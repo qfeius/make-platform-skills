@@ -136,14 +136,17 @@ makecli app create <appKey> [--name <display>] [--description <desc>] [--dry-run
 - `--dry-run`: validate remote creation only (`X-Dry-Run` header) — no scaffold, no git, no repo prep
 - `-f`: create from a Make.App YAML, **remote only, no scaffold**
 
-### app clone / pull
+### app clone and pull
 
 ```
 makecli app clone <appKey> [--context <context>] [--profile <profile>]
 makecli app pull [--context <context>] [--profile <profile>]
 ```
 
-Both fetch the Beta repository's `main` using Make credentials and the same repository resolution as deploy. `clone` targets `./<appKey>`; `pull` runs from an existing project root and reads `apps/dsl/app.yaml`. The target must have a clean worktree. They fetch to `make/main` and only fast-forward the current branch; if histories diverge they stop without merging. Inspect the fetched ref and resolve according to project branch rules. No Git remote or token is saved to `.git/config`.
+两者使用与部署相同的 Make 凭证和仓库定位方式。`make/main` 指向拉取的 Beta 仓库 `main` 提交，该提交可能尚未成功部署。
+
+- `clone` 拉到 `./<appKey>`。目录可以不存在、为空，或是该项目的干净 Git 仓库。
+- `pull` 在已有项目根目录运行，要求工作区干净。本地落后时会快进。双方各有新提交时，`pull` 不自动合并，当前分支保持不变。
 
 ### app list
 

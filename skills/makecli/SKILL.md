@@ -1,6 +1,6 @@
 ---
 name: makecli
-description: "Use when the user asks to manage Make platform resources with makecli — create/deploy apps, clone or pull app code, resolve deployment divergence, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
+description: "Use when the user asks to manage Make platform resources with makecli — create/deploy apps, clone or pull app code, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
 metadata:
   version: 0.7.9
 ---
@@ -60,7 +60,7 @@ User request arrives
     +- Create/update schema (entity, relation)?
     |   --> Declarative Workflow (preferred)
     |
-    +- Clone or pull app code / deploy rejected as non-fast-forward? --> Sync App Code
+    +- Clone or pull app code / non-fast-forward on deploy? --> Sync App Code
     |
     +- Deploy code to Beta (including recreate and deploy)? --> Deploy Code
     |
@@ -109,18 +109,7 @@ Key rules:
 
 ## Workflow: Sync App Code
 
-Use the Make CLI credentials to fetch the App's Beta repository; do not assume the user's Git credential helper has the Make token. Confirm the installed commands with `makecli app clone --help` or `makecli app pull --help` first. Preserve the same backend context and profile used for deployment.
-
-```bash
-# First checkout, from its parent directory:
-makecli app clone <appKey> --context <context> --profile <profile>
-# Existing Git project, from its root:
-makecli app pull --context <context> --profile <profile>
-```
-
-`clone` targets `./<appKey>`; `pull` reads `apps/dsl/app.yaml`. Both require a clean worktree and fetch Beta `main` with the Make token; they do not configure a Git remote. An empty remote has no code to pull. For an older CLI without these commands, report the limitation and check the available upgrade path; do not claim the capability is absent merely because it is hidden from parent help.
-
-If deployment is rejected as non-fast-forward, preserve local work, then use `pull` with the same context/profile. Pull is fast-forward only: on divergence it fetches to `make/main` and stops without merging. Verify the ref exists and inspect `git log --left-right --oneline HEAD...make/main` and `git diff HEAD make/main`; follow the project's branch rules before merging or rebasing, resolve conflicts, run applicable checks, and commit before retrying deploy. Do not force-push to bypass divergence. A fresh deploy can still be rejected if the remote changes again.
+[`makecli app clone <appKey>` 和 `makecli app pull`](references/cli-reference.md#app-clone-and-pull) 使用 Make 凭证拉取应用 Beta 仓库的 `main`。前者克隆项目，后者更新已有项目。能快进时，`pull` 更新当前分支。分叉时，远端提交已取回，本地分支不变。
 
 ## Workflow: Deploy Code
 
@@ -130,7 +119,7 @@ git add -A && git commit -m "..."      # deploy pushes committed HEAD; dirty wor
 makecli app deploy --context <context> --profile <profile> --wait  # push committed HEAD to Beta + block until terminal state
 ```
 
-Deploy reads the app key from `apps/dsl/app.yaml` and refuses apps never registered via `app create`.
+Deploy pushes the committed `HEAD` to the Beta repository’s `main`. It reads the app key from `apps/dsl/app.yaml` and refuses apps never registered via `app create`.
 
 **`--wait` is the agent-friendly path** — one call, one verdict:
 - Exit code **0** = build SUCCESS (environment URL printed as `URL:` row) / **2** = build FAILED or CANCELED (error detail printed) / **124** = timeout (`--timeout`, default 5m; build may still be running)
