@@ -136,6 +136,15 @@ makecli app create <appKey> [--name <display>] [--description <desc>] [--dry-run
 - `--dry-run`: validate remote creation only (`X-Dry-Run` header) — no scaffold, no git, no repo prep
 - `-f`: create from a Make.App YAML, **remote only, no scaffold**
 
+### app clone / pull
+
+```
+makecli app clone <appKey> [--context <context>] [--profile <profile>]
+makecli app pull [--context <context>] [--profile <profile>]
+```
+
+Both fetch the Beta repository's `main` using Make credentials and the same repository resolution as deploy. `clone` targets `./<appKey>`; `pull` runs from an existing project root and reads `apps/dsl/app.yaml`. The target must have a clean worktree. They fetch to `make/main` and only fast-forward the current branch; if histories diverge they stop without merging. Inspect the fetched ref and resolve according to project branch rules. No Git remote or token is saved to `.git/config`.
+
 ### app list
 
 ```

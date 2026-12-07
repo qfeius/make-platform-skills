@@ -1,8 +1,8 @@
 ---
 name: makecli
-description: "Use when the user asks to manage Make platform resources with makecli — create/deploy apps, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
+description: "Use when the user asks to manage Make platform resources with makecli — create/deploy apps, clone or pull app code, resolve deployment divergence, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
 metadata:
-  version: 0.7.8
+  version: 0.7.9
 ---
 
 # makecli — Make Platform CLI
@@ -60,6 +60,8 @@ User request arrives
     +- Create/update schema (entity, relation)?
     |   --> Declarative Workflow (preferred)
     |
+    +- Clone or pull app code / deploy rejected as non-fast-forward? --> Sync App Code
+    |
     +- Deploy code to Beta (including recreate and deploy)? --> Deploy Code
     |
     +- Publish Beta to Prod / 发布到 prod 环境上? --> Promote Beta to Prod
@@ -104,6 +106,21 @@ Key rules:
 - Entity/Relation: create if new, update if exists. **App is create-only — apply never updates an existing App**
 - A raw CLI exit `1` can also be an execution error. The verified preview tool returns `0` for verified no differences, `1` for verified differences, and `2` to stop; follow the linked workflow before confirmation or apply.
 - Directory scan recurses into immediate subdirs by default (`--max-depth 2`, shared by diff/apply)
+
+## Workflow: Sync App Code
+
+Use the Make CLI credentials to fetch the App's Beta repository; do not assume the user's Git credential helper has the Make token. Confirm the installed commands with `makecli app clone --help` or `makecli app pull --help` first. Preserve the same backend context and profile used for deployment.
+
+```bash
+# First checkout, from its parent directory:
+makecli app clone <appKey> --context <context> --profile <profile>
+# Existing Git project, from its root:
+makecli app pull --context <context> --profile <profile>
+```
+
+`clone` targets `./<appKey>`; `pull` reads `apps/dsl/app.yaml`. Both require a clean worktree and fetch Beta `main` with the Make token; they do not configure a Git remote. An empty remote has no code to pull. For an older CLI without these commands, report the limitation and check the available upgrade path; do not claim the capability is absent merely because it is hidden from parent help.
+
+If deployment is rejected as non-fast-forward, preserve local work, then use `pull` with the same context/profile. Pull is fast-forward only: on divergence it fetches to `make/main` and stops without merging. Verify the ref exists and inspect `git log --left-right --oneline HEAD...make/main` and `git diff HEAD make/main`; follow the project's branch rules before merging or rebasing, resolve conflicts, run applicable checks, and commit before retrying deploy. Do not force-push to bypass divergence. A fresh deploy can still be rejected if the remote changes again.
 
 ## Workflow: Deploy Code
 
