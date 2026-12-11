@@ -1,8 +1,8 @@
 ---
 name: makecli
-description: "Use when the user asks to manage Make platform resources with makecli — create/deploy apps, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
+description: "Use when the user asks to manage Make platform resources with makecli, including automations, event subscriptions and execution history (配置自动化、订阅事件、查询运行记录) — create/deploy apps, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
 metadata:
-  version: 0.7.8
+  version: 0.7.9
 ---
 
 # makecli — Make Platform CLI
@@ -12,7 +12,17 @@ metadata:
 makecli is the CLI for the Make agentic development platform.
 It manages Apps, Entities, Relations, Records, code deployment, and build/deployment logs.
 
+## Automations and subscriptions
+
+| User wants | Use | Verify with |
+| --- | --- | --- |
+| “把每条新订单通知 ERP”：deliver Make's standard record events to an HTTPS receiver; the receiver decides what to do | [Event subscription](references/event-subscriptions.md) | `event notification list/get` |
+| “大额订单才提醒采购”：Make evaluates a condition, runs on a schedule, sends a message or builds a custom HTTP request | [Design the rule](../makedsl/references/AutomationDSL.md), then [configure it](references/automation.md) | `automation run list/get` |
+
+An HTTP destination alone does not distinguish the two. If “notify our system” is ambiguous, ask whether it expects standard events or Make should apply a business rule and send a tailored message. For an existing failure, inspect the original notification or run; do not create a second delivery path.
+
 ## Installation
+
 
 ```bash
 brew tap qfeius/makecli
@@ -43,7 +53,7 @@ Keep backend context separate from the app's role and deployment environment:
 | Word | Meaning | Values | Where |
 |------|---------|--------|-------|
 | **context** | which Make backend the CLI talks to | `dev` / `test` / `production` | global `--context`, profile `context`, `makecli context use` (`[settings] context`) |
-| **appRole** | which half of an app pair a command targets | `beta` / `prod` (`all` for deletion) | `logs deploy --appRole` defaults to `beta`; `app delete --appRole` is required |
+| **appRole** | which half of an app pair a command targets | `beta` / `prod` (`all` for deletion) | `automation`, `event`, and `logs deploy` default to the beta app environment; pass `--appRole prod` to target production; `app delete --appRole` is required |
 | **environment** | an app's deployment target | `beta` / `production` | `app deploy` is beta-only; `app promote` is beta → production |
 
 Every app is a **prod/beta pair** on the server, both living in the same backend context. `app deploy` only ever pushes to beta (no `--env`). Production is reached **only** by `app promote` (beta → production) — there is no direct production push. Preserve the current profile and backend context through deploy, promote, and verification; check local command help before relying on flags from an older CLI.
