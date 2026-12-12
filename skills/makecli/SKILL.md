@@ -1,8 +1,8 @@
 ---
 name: makecli
-description: "Use when the user asks to manage Make platform resources with makecli — create/deploy apps, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
+description: "Use when the user asks to manage Make platform resources with makecli — create/deploy apps, clone or pull app code, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
 metadata:
-  version: 0.7.8
+  version: 0.7.9
 ---
 
 # makecli — Make Platform CLI
@@ -60,6 +60,8 @@ User request arrives
     +- Create/update schema (entity, relation)?
     |   --> Declarative Workflow (preferred)
     |
+    +- Clone or pull app code / non-fast-forward on deploy? --> Sync App Code
+    |
     +- Deploy code to Beta (including recreate and deploy)? --> Deploy Code
     |
     +- Publish Beta to Prod / 发布到 prod 环境上? --> Promote Beta to Prod
@@ -105,6 +107,10 @@ Key rules:
 - A raw CLI exit `1` can also be an execution error. The verified preview tool returns `0` for verified no differences, `1` for verified differences, and `2` to stop; follow the linked workflow before confirmation or apply.
 - Directory scan recurses into immediate subdirs by default (`--max-depth 2`, shared by diff/apply)
 
+## Workflow: Sync App Code
+
+[`makecli app clone <appKey>` 和 `makecli app pull`](references/cli-reference.md#app-clone-and-pull) 使用 Make 凭证拉取应用 Beta 仓库的 `main`。前者克隆项目，后者更新已有项目。能快进时，`pull` 更新当前分支。分叉时，远端提交已取回，本地分支不变。
+
 ## Workflow: Deploy Code
 
 ```bash
@@ -113,7 +119,7 @@ git add -A && git commit -m "..."      # deploy pushes committed HEAD; dirty wor
 makecli app deploy --context <context> --profile <profile> --wait  # push committed HEAD to Beta + block until terminal state
 ```
 
-Deploy reads the app key from `apps/dsl/app.yaml` and refuses apps never registered via `app create`.
+Deploy pushes the committed `HEAD` to the Beta repository’s `main`. It reads the app key from `apps/dsl/app.yaml` and refuses apps never registered via `app create`.
 
 **`--wait` is the agent-friendly path** — one call, one verdict:
 - Exit code **0** = build SUCCESS (environment URL printed as `URL:` row) / **2** = build FAILED or CANCELED (error detail printed) / **124** = timeout (`--timeout`, default 5m; build may still be running)
