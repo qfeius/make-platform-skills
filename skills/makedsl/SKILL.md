@@ -1,8 +1,8 @@
 ---
 name: makedsl
-description: Use when designing or generating Make platform DSL YAML — defining apps, entities, fields, relations, views, record schemas, fixed field defaults, or opt-in business drafts. Also triggered by requests like "建模", "建表", "加字段", "字段默认值", "保存草稿", "定义关联", or "生成 DSL". Does not deploy resources (use makecli), build frontend UI (makeui), implement Service/API code (make-app-service), handle auth (make-app-auth), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior (use canvas-table-integration).
+description: Use when designing or generating Make platform DSL YAML — defining apps, entities, fields, relations, views, automation triggers, conditions and actions, record schemas, fixed field defaults, or opt-in business drafts. Also triggered by requests like "配置自动化", "建模", "建表", "加字段", "字段默认值", "保存草稿", "定义关联", or "生成 DSL". Does not deploy resources (use makecli), build frontend UI (makeui), implement Service/API code (make-app-service), handle auth (make-app-auth), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior (use canvas-table-integration).
 metadata:
-  version: 0.2.18
+  version: 0.2.19
 ---
 
 # makedsl usage
@@ -37,6 +37,7 @@ Use `canvas-table-integration` for CanvasTable display, columns, renderers, or c
 | Topic | Read |
 | --- | --- |
 | Make Meta API schema access | `references/MetaAPIDesign.md` |
+| 编写或修改自动化：选触发器、写条件、引用变量、组合动作 | [Automation DSL](references/AutomationDSL.md)；按目标环境选已支持的节点，创建与运行记录查询见 [makecli](../makecli/references/automation.md)。 |
 | Make Data API and relation payloads | `references/DataAPIDesign.md` |
 | Single-Entity aggregate API, dimensions, metrics, Lookup and NULL | [聚合统计](references/DataAPIDesign.md#聚合统计-record-数据); App integration belongs to `make-app-service` |
 | Relation declarations | `references/RelationDesign.md` |
