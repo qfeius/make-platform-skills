@@ -1,8 +1,8 @@
 ---
 name: makecli
-description: "Use when the user asks to manage Make platform resources with makecli — clone or sync Make App code, resolve a rejected push, create/deploy apps, promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"拉取已有应用\", \"同步队友代码\", \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
+description: "Use when the user asks to manage Make platform resources with makecli — clone or sync Make App code, resolve a rejected push, create/deploy apps, redeploy remote builds (重新构建), promote beta to production, check build/deploy progress or app URLs, read build/deployment logs, entities, relations, records, query server-side statistics (统计、汇总、分组统计), inspect resources, switch backend context, log in to Make, or run makecli CLI commands. Also triggered by requests like \"拉取已有应用\", \"同步队友代码\", \"部署\", \"发布到 production\", \"promote\", \"部署进度\", \"构建状态\", \"构建日志\", \"部署日志\", \"apply\", \"查看应用\", \"创建记录\", \"登录 Make\", \"切换环境\", or \"/makecli\". Does not own DSL schema design (use makedsl), frontend UI (makeui), auth (make-app-auth), Service/API code (make-app-service), runtime packaging (make-app-runtime), OCR integration (make-integration), or canvas-table behavior."
 metadata:
-  version: 0.7.15
+  version: 0.7.16
 ---
 
 # makecli — Make Platform CLI
@@ -63,7 +63,7 @@ Keep backend context separate from the app's role and deployment environment:
 | **appRole** | which half of an app pair a command targets | `beta` / `prod` (`all` for deletion) | `logs deploy --appRole` defaults to `beta`; `app delete --appRole` is required |
 | **environment** | an app's deployment target | `beta` / `production` | `app deploy` is beta-only; `app promote` is beta → production |
 
-Use the actual App role and pairing in the selected backend context. Production promotion requires a verified prod/beta pair. `app deploy` only ever pushes to beta (no `--env`). Production is reached **only** by `app promote` (beta → production) — there is no direct production push. Preserve the current profile and backend context through deploy, promote, and verification; check local command help before relying on flags from an older CLI.
+Use the actual App role and pairing in the selected backend context. Production promotion requires a verified prod/beta pair. `app deploy` only ever pushes to beta (no `--env`). Only `app promote` publishes Beta to Prod. `app redeploy` rebuilds the selected environment’s latest build source in place. Preserve the current profile and backend context through deploy, promote, and verification; check local command help before relying on flags from an older CLI.
 
 ## Decision Tree
 
@@ -80,7 +80,7 @@ User request arrives
     +- Clone or sync Make App code / teammate changes / Git credentials popup?
     |   --> App code delivery guide below
     |
-    +- Deploy to Beta / publish to Prod / check progress or logs?
+    +- Deploy to Beta / rebuild remote code / publish to Prod / check progress or logs?
     |   --> App code delivery guide below
     |
     +- App overview + environment URLs? --> app info <appKey>
@@ -122,7 +122,7 @@ Key rules:
 
 ## App code delivery
 
-首次取得已有 App、同步队友代码、处理 Git 登录弹窗或推送被拒、部署到 Beta、核验结果及发布到 Prod，统一按 [Make App 代码同步与部署指南](references/app-code-delivery.md) 执行。
+首次取得已有 App、同步队友代码、处理 Git 登录弹窗或推送被拒、部署到 Beta、重新构建远端代码、核验结果及发布到 Prod，统一按 [Make App 代码同步与部署指南](references/app-code-delivery.md) 执行。
 
 ## Workflow: Imperative Operations
 
