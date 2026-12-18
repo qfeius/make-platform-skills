@@ -13,6 +13,7 @@
 | 第一次取得已经存在的 App | 在目标父目录确认没有会被覆盖的同名工作区，再运行 `makecli app clone <appKey> --context <context> --profile <profile>`。 |
 | 在已有工作区同步队友代码 | 在包含目标 `apps/dsl/app.yaml` 的项目根运行 `makecli app pull --context <context> --profile <profile>`。只要求同步且拉取成功时，到此报告更新结果。遇到分叉或工作区报错，按 [多人同步与工作区保护](#多人同步与工作区保护) 处理。 |
 | 将本地修改部署到 Beta | 在目标 App 根目录按下文「部署到 Beta」执行。正常部署无需先拉取；遇到明确的远端领先或 non-fast-forward 再同步。 |
+| 重新构建指定环境的远端代码 | 使用 `makecli app redeploy`，见下文「重新构建远端代码」。 |
 | 将已验收的 Beta 发布到 Prod | 按下文「从 Beta 发布到 Prod」执行。 |
 
 Make 仓库只接受 Make Token。看到 `.git`、`origin` 或仓库 URL，也不要用系统 Git 对远端执行 `clone`、`fetch`、`pull`、`push` 等操作。可以用本地 `git status`、`git diff`、`git log` 核对工作，在任务授权范围内暂存和提交选定的文件。
@@ -83,6 +84,16 @@ jq -s --arg app "$app_key" --arg prod "$prod_app_key" --arg beta "$beta_app_key"
 ```
 
 其他客户端应提示用户可确认发布同一目标、编号和完整 SHA。展示提示不构成授权。这次提升已成功，或已确认该 Beta 代码和 Console 配置都已发布时，省略提示。仅凭 SHA 无法确认配置是否已发布。
+
+## 重新构建远端代码
+
+先检查 `makecli app redeploy --help`。命令直接执行，不弹确认框。它使用目标环境最近一次构建的代码，包括失败的构建，可能与线上版本不同。它不推送本地代码，也不会把 Beta 发布到 Prod。只有用户明确授权重建 Prod 时才使用生产命令。
+
+- 当前项目默认从 `apps/dsl/app.yaml` 取应用，重建 Beta 用 `makecli app redeploy --context <context> --profile <profile> --wait`。
+- 指定应用时 `--app` 优先，无需本地 Git。重建 Prod 用 `makecli app redeploy --app <appKey> --appRole prod --context <context> --profile <profile> --wait`。
+- 超时或创建结果不明时，只用 `--status` 查询，避免重复创建。沿用原来的应用、角色、后端和凭证，例如 `makecli app redeploy --status --app <appKey> --appRole <role> --context <context> --profile <profile> --wait`，将角色替换为 `beta` 或 `prod`。
+
+单次查询返回该环境最新任务。每次等待只跟踪开始时选中的任务。再次查询可能选到其他人的新构建，先核对回执中的 `buildTaskId`，编号不同就不能据此确认原任务完成。详见[命令参数和退出码](cli-reference.md#app-redeploy)。
 
 ## 从 Beta 发布到 Prod
 

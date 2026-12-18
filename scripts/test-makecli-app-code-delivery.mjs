@@ -33,14 +33,14 @@ test('各入口均禁止远端 Git，实际交付示例沿用任务目标且只�
         const command = line.trim().replace(/^\$\s+/, '');
         const where = `${entry}: ${command}`;
         assert.doesNotMatch(command, remoteGit, where);
-        const match = command.match(/^makecli (app (?:create|clone|pull|deploy|promote|info)|logs deploy)\b(.*)$/);
+        const match = command.match(/^makecli (app (?:create|clone|pull|deploy|redeploy|promote|info)|logs deploy)\b(.*)$/);
         if (!match) continue;
         const [, operation, rest] = match;
         const args = rest.trim().split(/\s+/);
         if (args.includes('--help') || /\[--/.test(rest) || (inline && !rest.trim())) continue;
         assert.match(rest, /(?:^|\s)--context <context>(?:\s|$)/, where);
         assert.match(rest, /(?:^|\s)--profile <profile>(?:\s|$)/, where);
-        if (['app clone', 'app pull', 'app deploy', 'app promote'].includes(operation)) {
+        if (['app clone', 'app pull', 'app deploy', 'app redeploy', 'app promote'].includes(operation)) {
           assert.equal(entry, guideEntry, where);
           assert.doesNotMatch(rest, /(?:^|\s)--(?:env|force)\b/, where);
           if (args.includes('--status')) continue;
@@ -54,7 +54,7 @@ test('各入口均禁止远端 Git，实际交付示例沿用任务目标且只�
       }
     }
   }
-  assert.deepEqual([...examples].sort(), ['app clone', 'app deploy', 'app promote', 'app pull']);
+  assert.deepEqual([...examples].sort(), ['app clone', 'app deploy', 'app promote', 'app pull', 'app redeploy']);
 });
 
 test('Git 凭据提示和旧版能力缺失都能回到 Make 身份和正确的命令发现入口', () => {
@@ -397,4 +397,22 @@ test('成功且适用时展示 Beta 后续操作，浏览器验收独立报告',
   assert.match(guide, /(?:其他|不支持)[^。\n]*客户端(?:则|应|须|必须|直接)?(?:提示|显示|输出)/, '其他客户端须给出同义提示');
   assert.match(guide, /(?:浏览器验收[^。\n]*(?:单独|独立)|(?:单独|独立)[^。\n]*浏览器验收)/);
   assert.doesNotMatch(guide, /(?:仅在|只有)[^。\n]*浏览器验收(?:通过|成功)[^。\n]*(?:提示|展示|后续操作)/);
+});
+
+test('重新构建按目标环境选最新构建，查询和等待不重复创建', () => {
+  const entry = read(new URL('makecli/SKILL.md', root));
+  const reference = read(new URL('makecli/references/cli-reference.md', root));
+  assert.ok(entry.includes('重新构建') && entry.includes('app redeploy'));
+  const section = guide.split('## 重新构建远端代码')[1]?.split('\n## ')[0] ?? '';
+  assert.match(section, /最近一次构建/);
+  assert.match(section, /明确授权.*Prod/);
+  assert.match(section, /makecli app redeploy --app <appKey> --appRole prod .*--wait/);
+  assert.match(section, /makecli app redeploy --status .*--wait/);
+  assert.match(section, /超时.*--status/);
+  assert.match(section, /不推送本地/);
+  const flags = reference.split('### app redeploy')[1]?.split('\n### ')[0] ?? '';
+  for (const flag of ['--app ', '--appRole beta|prod', '--status', '--wait', '--timeout', '--output']) {
+    assert.ok(flags.includes(flag), flag);
+  }
+  assert.doesNotMatch(section + flags, /--(?:id|yes|force|commit-sha|build-id)\b/);
 });

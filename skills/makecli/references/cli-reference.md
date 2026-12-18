@@ -175,7 +175,7 @@ makecli app deploy [--force] [--wait] [--timeout 5m] [--status] [--output table|
 - Runs from the project directory; app key comes from `apps/dsl/app.yaml` (no `--app` flag)
 - Pushes the **committed HEAD as-is** — requires a clean worktree and an existing Git repository with a commit
 - Refuses apps never registered via `app create` (see [app create](#app-create) for registration)
-- Target is always the App's **beta** environment — there is no `--env` and no confirmation prompt. Production is reached only through `app promote` (below); `--context` chooses the backend only
+- Target is always the App's **beta** environment — there is no `--env` and no confirmation prompt. Only `app promote` publishes Beta to Prod; `--context` chooses the backend only
 
 **Progress & waiting** (the lookup selects by target and commit SHA; a rebuild can return a different BuildTask ID):
 
@@ -189,6 +189,18 @@ makecli app deploy [--force] [--wait] [--timeout 5m] [--status] [--output table|
 - `--timeout` (default `5m`, requires `--wait`) bounds the wait; right after push the task may briefly not exist yet ("task not created yet") — the wait tolerates this window
 - The URL on build SUCCESS can point to a previous deployment. Verify Beta readiness for the pushed commit using the [delivery guide](app-code-delivery.md#部署到-beta).
 - `--output json` (requires `--status`): stdout is a single BuildTask object (`status`, `phase`, `errorCode`, `errorMessage`, `url` on success, …); with `--wait`, progress goes to stderr so stdout stays parseable
+
+### app redeploy
+
+```
+makecli app redeploy [--app <appKey>] [--appRole beta|prod] [--status] [--wait] [--timeout 5m] [--output auto|table|json]
+```
+
+- Uses the selected environment’s latest build source, even if that build failed. Starts immediately without a confirmation prompt or local Git. Defaults to Beta. Use Prod only with explicit authorization.
+- `--app` overrides `apps/dsl/app.yaml`. Outside a project, supply the application key.
+- Without `--wait`, a successful creation returns the receipt, not a deployment verdict. `--status` reads the latest build in that environment without creating one. Exit 0 for a snapshot means the read succeeded.
+- `--wait` tracks the selected task through build success and a matching Ready deployment. Exit 2 means failure or cancellation, 124 means timeout. `--timeout` requires `--wait`. After timeout, query status and compare `buildTaskId` because a newer build may exist.
+- JSON includes `appKey`, `appRole`, `buildTaskId` (decimal string) and build `status`. Successful waits include `deploymentStatus` and the URL when available. See the [delivery guide](app-code-delivery.md#重新构建远端代码).
 
 ### app promote
 
