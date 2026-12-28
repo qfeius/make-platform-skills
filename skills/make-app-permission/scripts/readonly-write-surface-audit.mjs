@@ -185,7 +185,7 @@ export function maskTypeDeclarations(stripped, file) {
   };
 
   // 1. interface Foo<...> { ... }
-  const interfaceDecl = /(?:^|[;\n}])([ \t]*(?:export[ \t]+)?(?:declare[ \t]+)?interface[ \t]+[A-Za-z_$][\w$]*)/g;
+  const interfaceDecl = /(?:^|[;\n}])([ \t]*(?:export\s+)?(?:declare\s+)?interface\s+[A-Za-z_$][\w$]*)/g;
   for (const match of code.matchAll(interfaceDecl)) {
     const start = match.index + match[0].length - match[1].length;
     let cursor = match.index + match[0].length;
@@ -203,7 +203,7 @@ export function maskTypeDeclarations(stripped, file) {
   }
 
   // 2. type Foo<...> = ...;
-  const typeAliasDecl = /(?:^|[;\n}])([ \t]*(?:export[ \t]+)?(?:declare[ \t]+)?type[ \t]+[A-Za-z_$][\w$]*)/g;
+  const typeAliasDecl = /(?:^|[;\n}])([ \t]*(?:export\s+)?(?:declare\s+)?type\s+[A-Za-z_$][\w$]*)/g;
   for (const match of code.matchAll(typeAliasDecl)) {
     const start = match.index + match[0].length - match[1].length;
     let cursor = match.index + match[0].length;
@@ -286,23 +286,8 @@ export function maskTypeDeclarations(stripped, file) {
   //    e.g. `const x: import('@qfei-design/make-app-actions').Props = ...`
   for (const match of code.matchAll(new RegExp(`\\b(?:const|let|var)\\s+(${identifier})\\s*:`, 'g'))) {
     const colon = match.index + match[0].length - 1;
-    let cursor = colon + 1;
-    let depth = 0;
-    let foundEq = false;
-    while (cursor < code.length) {
-      const ch = code[cursor];
-      if ('([{<'.includes(ch)) depth++;
-      else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
-      else if (ch === '>' && code[cursor - 1] !== '=') depth = Math.max(0, depth - 1);
-      else if (depth === 0 && ch === '=' && code[cursor + 1] !== '>' && code[cursor + 1] !== '=') {
-        foundEq = true;
-        break;
-      } else if (depth === 0 && ch === ';') {
-        break;
-      }
-      cursor++;
-    }
-    if (foundEq) {
+    const cursor = annotationEnd(code, colon);
+    if (code[cursor] === '=') {
       const rawType = stripped.slice(colon, cursor);
       if (/\bimport\s*\(|MakeService\./.test(rawType)) blank(colon, cursor);
     }
@@ -424,38 +409,33 @@ function extractParamNames(paramListText) {
   return { names, literalUnions, paramTypes, firstParam };
 }
 
-// Skip an optional `: ReturnType` annotation (balanced across `<...>`, `{...}`, `(...)`, `[...]`)
-// right after a parameter list `)` and return the index of the function/method body's `{` (or -1).
-function findBodyBraceAfterParams(source, mask, afterCloseParen) {
-  let cursor = afterCloseParen;
-  while (cursor < mask.length && /\s/.test(mask[cursor])) cursor++;
-  if (mask[cursor] === '{') return cursor;
-  if (mask[cursor] !== ':') return -1;
-  cursor++;
-  let parenDepth = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let angleDepth = 0;
-  while (cursor < mask.length) {
-    const ch = mask[cursor];
-    if (ch === '(') parenDepth++;
-    else if (ch === ')') { if (--parenDepth < 0) return -1; }
-    else if (ch === '[') bracketDepth++;
-    else if (ch === ']') { if (--bracketDepth < 0) return -1; }
-    else if (ch === '<' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) angleDepth++;
-    else if (ch === '>' && mask[cursor - 1] !== '=' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth > 0) angleDepth--;
-    else if (ch === '{') {
-      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0) return cursor;
-      braceDepth++;
-    } else if (ch === '}') {
-      if (braceDepth === 0) return -1;
-      braceDepth--;
-    } else if (ch === ';' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && angleDepth === 0) {
-      return -1;
-    }
-    cursor++;
+// Locate the body delimiter after a balanced return annotation. A leading
+// object type is part of the signature, not the function body.
+function bodyDelimiter(source, mask, afterParams) {
+  let i = afterParams;
+  while (/\s/.test(mask[i])) i++;
+  if (mask[i] !== ':') return i;
+  const colon = i++;
+  while (i < mask.length) {
+    const ch = mask[i];
+    if (ch === '=' && mask[i + 1] === '>') return i;
+    if (ch === '{' && !/[:|&?]$/.test(mask.slice(colon, i).trimEnd())) return i;
+    if ('([{'.includes(ch)) {
+      const close = closingIndex(source, i);
+      if (close < 0) return -1;
+      i = close + 1;
+    } else if (ch === '<') {
+      i = skipTypeArguments(source, mask, i);
+      if (i < 0) return -1;
+    } else if (',;=)}]'.includes(ch)) return -1;
+    else i++;
   }
   return -1;
+}
+
+function findBodyBraceAfterParams(source, mask, afterCloseParen) {
+  const delimiter = bodyDelimiter(source, mask, afterCloseParen);
+  return mask[delimiter] === '{' ? delimiter : -1;
 }
 
 function isMethodOrFunctionDeclaration(source, mask, call) {
@@ -471,46 +451,63 @@ function isMethodOrFunctionDeclaration(source, mask, call) {
   return false;
 }
 
+// A comma at depth zero ends a concise arrow or a variable initializer,
+// not a parameter scope covering all subsequent arguments/declarators.
+function initializerEnd(source, mask, start) {
+  const end = expressionEnd(source, mask, start);
+  for (let i = start; i < end; i++) {
+    if (mask[i] === ',') return i;
+    if ('([{'.includes(mask[i])) {
+      const close = closingIndex(source, i);
+      if (close < 0) break;
+      i = close;
+    } else if (mask[i] === '<') {
+      const after = skipTypeArguments(source, mask, i);
+      if (after > i) i = after - 1;
+    }
+  }
+  return end;
+}
+
 function collectParamScopes(stripped, mask) {
   const scopes = [];
   // 1. Parenthesized parameter lists followed by `=>` or `{` (functions, methods, arrows)
   for (let i = 0; i < mask.length; i++) {
     if (mask[i] !== '(') continue;
-    const before = mask.slice(Math.max(0, i - 48), i);
-    if (/\b(?:if|while|for|switch|return|throw|new)\s*$/.test(before)) continue;
+    const before = mask.slice(0, i);
+    if (/\b(?:if|while|for|switch)\s*$/.test(before)) continue;
     const close = closingIndex(stripped, i);
     if (close < 0) continue;
-    const tail = mask.slice(close + 1);
+    const delimiter = bodyDelimiter(stripped, mask, close + 1);
     let bodyStart = -1;
     let bodyEnd = -1;
     let fnName = null;
-    const fnHeader = before.match(new RegExp(`(?:\\bfunction\\s+)?(${identifier})\\s*(?:<[^>\n]*>\\s*)?$`));
+    const fnHeader = before.match(/([A-Za-z_$][\w$]*)\s*(?:<[^;{}]*>\s*)?$/);
     if (fnHeader && !/^(?:return|throw|await|typeof|void|delete|case|else)$/.test(fnHeader[1])) {
       fnName = fnHeader[1];
     }
     const isCatch = /\bcatch\s*$/.test(before);
-    const arrowMatch = tail.match(/^\s*(?::\s*[^;={\n]{1,120})?=>\s*/);
-    if (arrowMatch) {
-      const afterArrow = close + 1 + arrowMatch[0].length;
+    if (delimiter >= 0 && mask.startsWith('=>', delimiter)) {
+      fnName = null;
+      let afterArrow = delimiter + 2;
+      while (/\s/.test(mask[afterArrow])) afterArrow++;
       if (mask[afterArrow] === '{') {
         const end = closingIndex(stripped, afterArrow);
         if (end >= 0) { bodyStart = afterArrow; bodyEnd = end + 1; }
       } else {
         bodyStart = afterArrow;
-        bodyEnd = expressionEnd(stripped, mask, afterArrow);
+        bodyEnd = initializerEnd(stripped, mask, afterArrow);
       }
-    } else if (isCatch || fnName || /\bfunction\s*$/.test(before)) {
-      const openBrace = findBodyBraceAfterParams(stripped, mask, close + 1);
-      if (openBrace >= 0) {
+    } else if (isCatch || fnName || /(?:\bfunction\s*\*?|[\]>])\s*$/.test(before)) {
+      const openBrace = delimiter;
+      if (mask[openBrace] === '{') {
         const end = closingIndex(stripped, openBrace);
         if (end >= 0) { bodyStart = openBrace; bodyEnd = end + 1; }
       }
     }
     if (bodyStart >= 0 && bodyEnd > bodyStart) {
       const { names, literalUnions, paramTypes, firstParam } = extractParamNames(stripped.slice(i + 1, close));
-      if (names.size > 0 || fnName) {
-        scopes.push({ headerStart: i, bodyStart, bodyEnd, params: names, literalUnions, paramTypes, fnName, firstParam, isFunctionScope: !isCatch });
-      }
+      scopes.push({ headerStart: i, bodyStart, bodyEnd, params: names, literalUnions, paramTypes, fnName, firstParam, isFunctionScope: !isCatch });
     }
   }
   // 2. Single-identifier arrow parameters: `x => ...` (excluding TS return type annotations `(...): ReturnType =>`)
@@ -525,7 +522,7 @@ function collectParamScopes(stripped, mask) {
       const end = closingIndex(stripped, afterArrow);
       if (end >= 0) bodyEnd = end + 1;
     } else {
-      bodyEnd = expressionEnd(stripped, mask, afterArrow);
+      bodyEnd = initializerEnd(stripped, mask, afterArrow);
     }
     if (bodyEnd > bodyStart) {
       scopes.push({
@@ -581,103 +578,69 @@ function collectParamScopes(stripped, mask) {
   return scopes.sort((a, b) => (a.bodyStart - b.bodyStart) || (b.bodyEnd - a.bodyEnd));
 }
 
+// Only complete annotations may terminate at ASI. In particular a newline
+// before the type, a union arm, or the initializer does not end the binding.
+function annotationEnd(mask, colon) {
+  let depth = 0;
+  for (let i = colon + 1; i < mask.length; i++) {
+    const ch = mask[i];
+    if ('([{<'.includes(ch)) depth++;
+    else if (')]}'.includes(ch) || (ch === '>' && mask[i - 1] !== '=')) {
+      if (depth === 0) return i;
+      depth--;
+    } else if (depth === 0) {
+      if (ch === ';' || ch === ',' || (ch === '=' && mask[i + 1] !== '>')) return i;
+      if (ch === '\n' || ch === '\r') {
+        const before = mask.slice(colon, i).trimEnd();
+        const after = mask.slice(i + 1).trimStart();
+        if (!/(?:[:|&?.]|=>|\b(?:extends|infer|keyof|typeof|readonly))$/.test(before)
+          && !/^(?:[=|&?:.<]|\bextends\b)/.test(after)) return i;
+      }
+    }
+  }
+  return mask.length;
+}
+
 function collectAllDeclarations(source, mask) {
   const results = [];
-  // 1. Simple variable declarations: `const|let|var name[: Type] [= expr]` (including typed/ASI uninitialized `let alias: T;` / `let alias\n`)
-  for (const match of mask.matchAll(new RegExp(`\\b(const|let|var)\\s+(${identifier})\\b`, 'g'))) {
+  for (const match of mask.matchAll(/\b(const|let|var)\s+/g)) {
+    const kind = match[1];
+    let index = match.index;
     let cursor = match.index + match[0].length;
-    let sawNewline = false;
-    while (cursor < mask.length && /\s/.test(mask[cursor])) {
-      if (mask[cursor] === '\n') sawNewline = true;
-      cursor++;
-    }
-    if (mask[cursor] === ':') {
-      cursor++;
-      sawNewline = false;
-      let depth = 0;
-      while (cursor < mask.length) {
-        const ch = mask[cursor];
-        if ('([{<'.includes(ch)) depth++;
-        else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
-        else if (ch === '>' && mask[cursor - 1] !== '=') depth = Math.max(0, depth - 1);
-        else if (depth === 0 && ch === '=' && mask[cursor + 1] !== '>' && mask[cursor + 1] !== '=') break;
-        else if (depth === 0 && (ch === ';' || ch === ',' || ch === '\n')) {
-          if (ch === '\n') sawNewline = true;
-          break;
-        }
-        cursor++;
+    while (cursor < mask.length) {
+      const start = cursor;
+      const destructured = /[{[]/.test(mask[start]);
+      if (destructured) {
+        const close = closingIndex(source, start);
+        if (close < 0) break;
+        cursor = close + 1;
+      } else {
+        const id = mask.slice(start).match(/^[A-Za-z_$][\w$]*/);
+        if (!id) break;
+        cursor += id[0].length;
       }
-    }
-    if (mask[cursor] !== '=' || mask[cursor + 1] === '=' || mask[cursor + 1] === '>') {
-      // Skip `for (let x of ...)` / `for (let x in ...)` — handled as loop-scoped bindings in collectParamScopes.
-      if (match[1] !== 'const' && !/^(?:of|in)\b/.test(mask.slice(cursor))
-        && (sawNewline || mask[cursor] === ';' || mask[cursor] === ',' || mask[cursor] === '\n' || cursor >= mask.length)) {
+      const patternText = source.slice(start, cursor);
+      while (/\s/.test(mask[cursor])) cursor++;
+      if (mask[cursor] === ':') cursor = annotationEnd(mask, cursor);
+      if (/^(?:of|in)\b/.test(mask.slice(cursor))) break;
+      const initialized = mask[cursor] === '=' && !/[=>]/.test(mask[cursor + 1]);
+      if (!initialized && (kind === 'const' || destructured)) break;
+      const end = initialized ? initializerEnd(source, mask, cursor + 1) : cursor;
+      const rhs = initialized ? source.slice(cursor + 1, end).trim() : '';
+      const rhsStart = initialized ? source.indexOf(rhs, cursor + 1) : -1;
+      const names = new Set();
+      extractDestructuredNames(patternText, names);
+      for (const name of names) {
         results.push({
-          kind: match[1],
-          name: match[2],
-          expression: '',
-          isDestructured: false,
-          uninitialized: true,
-          index: match.index,
-          end: cursor,
+          kind, name, index, end, nameStart: start, rhsStart, isDestructured: destructured,
+          uninitialized: !initialized, expression: destructured ? '' : rhs,
+          ...(destructured ? { patternText, rhsExpr: rhs } : {}),
         });
       }
-      continue;
-    }
-    let start = cursor + 1;
-    while (start < source.length && /[ \t]/.test(source[start])) start++;
-    const end = expressionEnd(source, mask, start);
-    results.push({
-      kind: match[1],
-      name: match[2],
-      expression: source.slice(start, end).trim(),
-      isDestructured: false,
-      index: match.index,
-      end,
-    });
-  }
-  // 2. Destructured variable declarations: `const|let|var { a, path: P } = expr` / `[a, b] = expr`
-  // Recorded with `isDestructured: true` so they properly shadow outer constants/Maps/setters!
-  for (const match of mask.matchAll(/\b(const|let|var)\s*([{[ ])/g)) {
-    let open = match.index + match[0].length - 1;
-    while (open < mask.length && /\s/.test(mask[open])) open++;
-    if (mask[open] !== '{' && mask[open] !== '[') continue;
-    const close = closingIndex(source, open);
-    if (close < 0) continue;
-    const patternText = source.slice(open, close + 1);
-    let cursor = close + 1;
-    while (cursor < mask.length && /\s/.test(mask[cursor])) cursor++;
-    if (mask[cursor] === ':') {
-      cursor++;
-      let depth = 0;
-      while (cursor < mask.length) {
-        const ch = mask[cursor];
-        if ('([{<'.includes(ch)) depth++;
-        else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
-        else if (ch === '>' && mask[cursor - 1] !== '=') depth = Math.max(0, depth - 1);
-        else if (depth === 0 && ch === '=' && mask[cursor + 1] !== '>' && mask[cursor + 1] !== '=') break;
-        else if (depth === 0 && ch === ';') break;
-        cursor++;
-      }
-    }
-    if (mask[cursor] !== '=' || mask[cursor + 1] === '=' || mask[cursor + 1] === '>') continue;
-    let rhsStart = cursor + 1;
-    while (rhsStart < source.length && /[ \t]/.test(source[rhsStart])) rhsStart++;
-    const end = expressionEnd(source, mask, rhsStart);
-    const rhsExpr = source.slice(rhsStart, end).trim();
-    const bound = new Set();
-    extractDestructuredNames(patternText, bound);
-    for (const name of bound) {
-      results.push({
-        kind: match[1],
-        name,
-        expression: '',
-        isDestructured: true,
-        patternText,
-        rhsExpr,
-        index: match.index,
-        end,
-      });
+      if (mask[end] !== ',') break;
+      cursor = end + 1;
+      while (/\s/.test(mask[cursor])) cursor++;
+      index = cursor;
     }
   }
   // 3. Nested `function name(...)` declarations (shadow outer bindings cleanly)
@@ -692,6 +655,16 @@ function collectAllDeclarations(source, mask) {
     });
   }
   return results.sort((a, b) => a.index - b.index);
+}
+
+// Permission-key evidence and write detection must agree on the binding
+// visible at a use, including parameters of nested methods and callbacks.
+export function permissionKeyBindings(source) {
+  const ctx = buildFileContext({ file: 'helper.ts', source });
+  return {
+    scopes: ctx.paramScopes,
+    resolve: (name, at) => resolveLexicalBindingAt(ctx, name, at),
+  };
 }
 
 function buildFileContext(entry) {
@@ -745,75 +718,114 @@ function bindingExtentForDecl(ctx, decl) {
   return { start: openBrace, end: closeEnd, fnScope };
 }
 
-// Check whether `targetExpr` (identifier or dotted property like `req.url`) is assigned between
-// `startPos` and `endPos` via direct assignment, compound assignment, OR multi-line destructuring assignment
-// (`({ target } = ...)`, `({ k: target } = ...)`, `[target] = ...`).
-function hasAnyAssignmentToTarget(ctx, targetExpr, startPos, endPos) {
-  if (startPos >= endPos) return false;
-  const sliceMask = ctx.mask.slice(startPos, endPos);
-  if (new RegExp(`(?<![.\\w$])${escapePattern(targetExpr)}\\s*(?:=(?!=|>)|[+?&|*/-]=)`).test(sliceMask)) {
-    return true;
-  }
-  // Scan balanced `{ ... } =` and `[ ... ] =` destructuring assignments across arbitrary newlines!
-  for (let i = startPos; i < endPos; i++) {
-    if (ctx.mask[i] !== '=' || ctx.mask[i + 1] === '=' || ctx.mask[i + 1] === '>') continue;
-    const prev = i > 0 ? ctx.mask[i - 1] : '';
-    if (prev === '=' || prev === '!' || prev === '<' || prev === '>') continue;
-    let k = i - 1;
-    while (k >= startPos && /\s/.test(ctx.mask[k])) k--;
-    if (k < startPos) continue;
-    const closeCh = ctx.mask[k];
-    if (closeCh !== '}' && closeCh !== ']') continue;
-    const openCh = closeCh === '}' ? '{' : '[';
-    let depth = 0;
-    let openPos = -1;
-    for (let j = k; j >= startPos; j--) {
-      if (ctx.mask[j] === closeCh) depth++;
-      else if (ctx.mask[j] === openCh) {
-        if (--depth === 0) { openPos = j; break; }
+const ASSIGNMENT = /^(?:=(?!=|>)|(?:&&|\|\||\?\?|\*\*|>>>|>>|<<|[+\-*/%&|^])=)/;
+
+// Read identifiers from masked code, but recover computed property keys from
+// the offset-aligned source. Unknown keys remain possible matches.
+function* references(ctx, names, start, end) {
+  const pattern = new RegExp(`(?<![.\\w$])(${[...names].map(escapePattern).join('|')})(?![\\w$])`, 'g');
+  for (const match of ctx.runtimeMask.slice(start, end).matchAll(pattern)) {
+    const name = match[1];
+    const pos = start + match.index;
+    if (/\.\s*$/.test(ctx.runtimeMask.slice(0, pos)) && !/\.\.\.\s*$/.test(ctx.runtimeMask.slice(0, pos))) continue;
+    const binding = resolveLexicalBindingAt(ctx, name, pos);
+    if (binding?.decl?.nameStart === pos) continue;
+    if (ctx.paramScopes.some(s => s.headerStart <= pos && pos < s.bodyStart && s.params.has(name))) continue;
+    let cursor = pos + name.length;
+    const keys = [];
+    while (cursor < end) {
+      const tail = ctx.runtimeMask.slice(cursor, end);
+      const member = tail.match(/^\s*(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)/);
+      if (member) {
+        keys.push(member[1]);
+        cursor += member[0].length;
+        continue;
       }
+      const bracket = tail.match(/^\s*(?:\?\.\s*)?\[/);
+      if (bracket) {
+        const open = cursor + bracket[0].length - 1;
+        const close = closingIndex(ctx.runtimeSource, open);
+        if (close < 0) break;
+        const key = unwrap(ctx.runtimeSource.slice(open + 1, close));
+        keys.push(isSingleQuotedLiteral(key) ? key.slice(1, -1) : null);
+        cursor = close + 1;
+        continue;
+      }
+      // Parenthesized lvalues and TS non-null assertions are transparent.
+      const wrapper = tail.match(/^\s*(?:!(?!=)|\)(?=\s*(?:[.[]|[?&|+*/%^-]*=(?!=|>))))/);
+      if (!wrapper) break;
+      cursor += wrapper[0].length;
     }
-    if (openPos < 0) continue;
-    // Skip `const|let|var { ... } =` declarations (those create new shadowed bindings, not reassignments)
-    if (/\b(?:const|let|var)\s*$/.test(ctx.mask.slice(Math.max(0, openPos - 16), openPos))) continue;
-    const patternMask = ctx.mask.slice(openPos, k + 1);
-    const targetRe = new RegExp(`(?<![.\\w$])${escapePattern(targetExpr)}(?![.\\w$])`, 'g');
-    for (const m of patternMask.matchAll(targetRe)) {
-      // In `{ other: target }`, `other` is followed by `:` (property key, not assigned target); skip key-only matches!
-      const after = patternMask.slice(m.index + m[0].length).trimStart();
-      if (after.startsWith(':')) continue;
-      return true;
+    const after = ctx.runtimeMask.slice(cursor, end).trimStart();
+    const operator = after.match(ASSIGNMENT)?.[0];
+    const before = ctx.runtimeMask.slice(start, pos).trimEnd();
+    yield { name, pos, binding, keys, cursor, before, after, operator };
+  }
+}
+
+function isPropertyKey(ref) {
+  return ref.after.startsWith(':') && /[{,]$/.test(ref.before);
+}
+
+function sameBinding(a, b) {
+  return a?.decl === b?.decl && a?.scope === b?.scope && a?.name === b?.name;
+}
+
+function hasAnyAssignmentToTarget(ctx, targetExpr, startPos, endPos, binding) {
+  if (startPos >= endPos) return false;
+  const [name, ...path] = targetExpr.split('.');
+  const matches = ref => sameBinding(binding, ref.binding) && ref.keys.length === path.length
+    && ref.keys.every((key, i) => key === null || key === path[i]);
+  for (const ref of references(ctx, [name], startPos, endPos)) {
+    if (!matches(ref)) continue;
+    if (ref.operator || /^(?:\+\+|--|(?:of|in)\b)/.test(ref.after)
+      || /(?:\+\+|--|\bdelete)$/.test(ref.before)) return true;
+  }
+  // Destructuring assigns the value position, not the property name.
+  for (const match of ctx.runtimeMask.slice(startPos, endPos).matchAll(/[}\]]\s*=(?!=|>)/g)) {
+    const close = startPos + match.index;
+    const openChar = match[0][0] === '}' ? '{' : '[';
+    let depth = 1;
+    let open = close;
+    while (--open >= startPos) {
+      if (ctx.runtimeMask[open] === match[0][0]) depth++;
+      if (ctx.runtimeMask[open] === openChar && --depth === 0) break;
+    }
+    if (open < startPos || /\b(?:const|let|var)\s*$/.test(ctx.mask.slice(0, open))) continue;
+    for (const ref of references(ctx, [name], open + 1, close)) {
+      if (matches(ref) && !ref.after.startsWith(':')) return true;
     }
   }
   return false;
 }
 
-function isVariableReassigned(ctx, name, afterDeclEnd, at) {
-  return hasAnyAssignmentToTarget(ctx, name, afterDeclEnd, at);
-}
-
-function isShadowedByParamAt(ctx, name, declIndex, at) {
-  return ctx.paramScopes.some(scope =>
-    scope.headerStart > declIndex
-    && scope.bodyStart <= at
-    && at < scope.bodyEnd
-    && scope.params.has(name));
+// A later textual assignment can run first in a closure. Only a stable
+// binding can lend its initializer to a positive identity proof.
+function isStableBinding(ctx, name, binding, at) {
+  if (!binding) return false;
+  const decl = binding.decl;
+  if (decl && (decl.uninitialized || decl.isDestructured || decl.end > at)) return false;
+  if (decl?.kind === 'const') return true;
+  const extent = decl ? bindingExtentForDecl(ctx, decl) : null;
+  if (decl?.kind === 'var' && ctx.decls.some(other => other !== decl && other.kind === 'var'
+    && other.name === name && !other.uninitialized && bindingExtentForDecl(ctx, other).fnScope === extent.fnScope)) return false;
+  const start = extent?.start ?? binding.scope.bodyStart;
+  const end = extent?.end ?? binding.scope.bodyEnd;
+  return !hasAnyAssignmentToTarget(ctx, name, start, end, binding);
 }
 
 // Resolve the innermost lexical binding (variable declaration with true JS `var` hoisting & closure capture,
 // destructuring, function declaration, or parameter/loop scope) for `name` visible at offset `at`.
 function resolveLexicalBindingAt(ctx, name, at) {
   if (!isIdentifier(name)) return null;
-  const atFnScope = enclosingFunctionScopeAt(ctx, at);
   const candidates = [];
 
   for (const decl of ctx.decls) {
     if (decl.name !== name) continue;
     const extent = bindingExtentForDecl(ctx, decl);
     if (at < extent.start || at >= extent.end) continue;
-    const isHoisted = decl.kind === 'var' || decl.kind === 'function';
-    const isClosureCapture = atFnScope !== extent.fnScope;
-    if (!isHoisted && decl.end > at && !isClosureCapture) continue;
+    // The lexical binding also shadows outer names in its TDZ. Whether
+    // its initializer is available is checked separately by the consumer.
     candidates.push({
       kind: 'decl',
       decl,
@@ -847,7 +859,7 @@ function resolveLexicalBindingAt(ctx, name, at) {
   });
   const best = candidates[0];
   return best.kind === 'param'
-    ? { kind: 'param', scope: best.scope, declIndex: best.declIndex }
+    ? { kind: 'param', name, scope: best.scope, declIndex: best.declIndex }
     : { kind: 'decl', decl: best.decl, declIndex: best.declIndex };
 }
 
@@ -855,16 +867,14 @@ function visibleDeclaration(ctx, name, at) {
   const binding = resolveLexicalBindingAt(ctx, name, at);
   if (!binding || binding.kind !== 'decl') return null;
   const decl = binding.decl;
-  if (decl.isDestructured || decl.uninitialized || decl.end > at) return null;
-  if (decl.kind !== 'const' && isVariableReassigned(ctx, name, decl.end, at)) return null;
+  if (!isStableBinding(ctx, name, binding, at)) return null;
   return decl;
 }
 
 function paramLiteralUnionAt(ctx, name, at) {
-  const match = ctx.paramScopes
-    .filter(scope => scope.bodyStart <= at && at < scope.bodyEnd && scope.literalUnions.has(name))
-    .at(-1);
-  return match ? match.literalUnions.get(name) : null;
+  const binding = resolveLexicalBindingAt(ctx, name, at);
+  return binding?.scope && isStableBinding(ctx, name, binding, at)
+    ? binding.scope.literalUnions.get(name) ?? null : null;
 }
 
 function isLocalCollectionAt(ctx, name, at) {
@@ -961,8 +971,9 @@ function resolveStringExpressionWithDecl(ctx, rawExpression, at, depth = 0) {
 
   // Check explicit `if (!<expr>.startsWith("<prefix>") ...) throw|return ...` prefix guards in the
   // enclosing function body, including `<expr>.slice("<trim>".length)` (e.g. authenticated Agent transport).
-  const sliceMatch = value.match(/^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.slice\(\s*(['"])([^'"]+)\2\.length\s*\)$/);
-  const guardedTarget = sliceMatch ? sliceMatch[1] : (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(value) ? value : null);
+  const normalizedPath = value.replace(/^[\w$]+(?:\s*\.\s*[\w$]+)+/, path => path.replace(/\s/g, ''));
+  const sliceMatch = normalizedPath.match(/^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.slice\(\s*(['"])([^'"]+)\2\.length\s*\)$/);
+  const guardedTarget = sliceMatch ? sliceMatch[1] : (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(normalizedPath) ? normalizedPath : null);
   if (guardedTarget) {
     const enclosing = ctx.paramScopes
       .filter(scope => scope.bodyStart <= at && at < scope.bodyEnd)
@@ -972,7 +983,8 @@ function resolveStringExpressionWithDecl(ctx, rawExpression, at, depth = 0) {
     const guardMask = codeMask(guardSlice);
     const atScope = scopeAt(ctx.mask, at);
     // Exact sole negated `startsWith(...)` disjunct — rejects `!url.startsWith(...) && strict`!
-    const exactNegStartsWithRe = new RegExp(`^!\\s*${escapePattern(guardedTarget)}\\.startsWith\\(\\s*(['"])([^'"]+)\\1\\s*\\)$`);
+    const pathPattern = guardedTarget.split('.').map(escapePattern).join('\\s*\\.\\s*');
+    const exactNegStartsWithRe = new RegExp(`^!\\s*${pathPattern}\\s*\\.\\s*startsWith\\s*\\(\\s*(['"])([^'"]+)\\1\\s*\\)$`);
     const isPrecededByUnbracedControl = (sliceMask, idx) => {
       const before = sliceMask.slice(0, idx).trimEnd();
       if (!before) return false;
@@ -1079,22 +1091,27 @@ function resolveStringExpressionWithDecl(ctx, rawExpression, at, depth = 0) {
         }
       }
       if (!unconditionallyTerminates) continue;
-      // Reject if `guardedTarget` (or its root/parent object) is reassigned (incl. multi-line destructuring),
-      // mutated via bracket/delete/Object.assign/Reflect.set, OR aliased into another variable (`const copy = req`)!
-      const afterGuardMask = ctx.mask.slice(guardEndAbs, at);
-      const targetParts = guardedTarget.split('.');
-      const targetRoot = targetParts[0];
-      const parentExpr = targetParts.length > 1 ? targetParts.slice(0, -1).join('.') : null;
-      const rootAliasedInEnclosing = new RegExp(`(?:=(?!=|>)\\s*${escapePattern(targetRoot)}|[{[,]\\s*(?:${identifier}\\s*:\\s*)?${escapePattern(targetRoot)}\\s*[,}\\]])(?![.\\w$])`).test(ctx.mask.slice(baseOffset, at));
-      const reassignedTarget = hasAnyAssignmentToTarget(ctx, guardedTarget, guardEndAbs, at)
-        || hasAnyAssignmentToTarget(ctx, targetRoot, guardEndAbs, at)
-        || (parentExpr && hasAnyAssignmentToTarget(ctx, parentExpr, guardEndAbs, at))
-        || rootAliasedInEnclosing
-        || (parentExpr && new RegExp(`(?<![.\\w$])${escapePattern(parentExpr)}\\s*\\[[^\\]]+\\]\\s*=(?!=|>)`).test(afterGuardMask))
-        || new RegExp(`(?<![.\\w$])${escapePattern(targetRoot)}\\s*\\[[^\\]]+\\]\\s*=(?!=|>)`).test(afterGuardMask)
-        || new RegExp(`\\bdelete\\s+(?:${escapePattern(guardedTarget)}|${escapePattern(targetRoot)}\\s*\\[)`).test(afterGuardMask)
-        || new RegExp(`\\b(?:Object\\.assign|Reflect\\.set|Object\\.defineProperty|Object\\.defineProperties)\\s*\\(\\s*(?:${escapePattern(targetRoot)}${parentExpr ? `|${escapePattern(parentExpr)}` : ''})\\b`).test(afterGuardMask);
-      if (reassignedTarget) continue;
+      const parts = guardedTarget.split('.');
+      const root = parts[0];
+      const binding = resolveLexicalBindingAt(ctx, root, at);
+      if (!sameBinding(binding, resolveLexicalBindingAt(ctx, root, baseOffset + ifMatch.index))) continue;
+      // A guard proves this path only. Passing or saving the root (or an
+      // intermediate object) lets another reference change the path.
+      const start = binding?.scope?.bodyStart ?? (binding?.decl ? bindingExtentForDecl(ctx, binding.decl).start : baseOffset);
+      const end = binding?.scope?.bodyEnd ?? (binding?.decl ? bindingExtentForDecl(ctx, binding.decl).end : ctx.mask.length);
+      let invalid = false;
+      for (const ref of references(ctx, [root], start, end)) {
+        const inClosure = enclosingFunctionScopeAt(ctx, ref.pos) !== enclosingFunctionScopeAt(ctx, at);
+        if (ref.pos >= at && !inClosure) continue;
+        if (!sameBinding(ref.binding, binding)) continue;
+        const parent = ref.keys.length < parts.length - 1 && ref.keys.every((k, i) => !k || k === parts[i + 1]);
+        if (parent && !isPropertyKey(ref)) { invalid = true; break; }
+        if (inClosure && (ref.operator || /\bdelete$/.test(ref.before))) { invalid = true; break; }
+      }
+      for (let i = 1; !invalid && i <= parts.length; i++) {
+        invalid = hasAnyAssignmentToTarget(ctx, parts.slice(0, i).join('.'), guardEndAbs, at, binding);
+      }
+      if (invalid) continue;
       let guardedPrefix = matchedPart[2];
       if (sliceMatch && guardedPrefix.startsWith(sliceMatch[3])) {
         guardedPrefix = guardedPrefix.slice(sliceMatch[3].length);
@@ -1132,101 +1149,151 @@ function resolveObjectExpression(ctx, rawExpression, at, depth = 0) {
   return resolveObjectExpressionWithDecl(ctx, rawExpression, at, depth).expr;
 }
 
-// Monotonic lexical-binding alias closure for `rootDecl`:
-// Tracks exact lexical binding `declIndex`es that may point to `rootDecl` across the enclosing scope
-// (including `var` across blocks, hoisted assignments, and closures declared above `rootDecl`).
-function collectObjectAliasBindings(ctx, rootDecl, scanStart, at) {
-  const trackedBindings = new Map([[rootDecl.index, rootDecl.name]]);
+// May-alias is a monotone graph. A conditional rebind can add an edge,
+// never remove a possible writer. Nodes are lexical bindings, not spellings.
+function collectObjectAliasBindings(ctx, rootDecl, scanStart, end) {
+  const identity = binding => {
+    if (binding?.scope) return 'param:' + binding.scope.headerStart + ':' + binding.name;
+    const decl = binding?.decl;
+    if (decl?.kind !== 'var') return decl;
+    return 'var:' + bindingExtentForDecl(ctx, decl).start + ':' + decl.name;
+  };
+  const tracked = new Set([identity({ decl: rootDecl })]);
   const trackedNames = new Set([rootDecl.name]);
-  const sliceMask = ctx.runtimeMask.slice(scanStart, at);
+  const aliasUses = new Set();
+  const edges = [];
+  const addEdge = (lhs, name, rhs, pos) => {
+    if (!lhs || !isIdentifier(rhs)) return;
+    const src = resolveLexicalBindingAt(ctx, rhs, pos);
+    if (src) edges.push({ from: identity(src), lhs, name, pos });
+  };
+  for (const decl of ctx.decls) {
+    if (!decl.expression || decl.index < scanStart || decl.end > end) continue;
+    const rhs = stripTypeAssertion(decl.expression);
+    if (!isIdentifier(rhs)) continue;
+    const pos = decl.rhsStart + decl.expression.indexOf(rhs);
+    addEdge(identity({ decl }), decl.name, rhs, pos);
+  }
+  const assignment = /(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?:&&|\|\||\?\?)?=(?!=|>)\s*\(*\s*([A-Za-z_$][\w$]*)(?![\w$])/g;
+  for (const m of ctx.runtimeMask.slice(scanStart, end).matchAll(assignment)) {
+    const start = scanStart + m.index;
+    const pos = start + m[0].length - m[2].length;
+    const lhs = resolveLexicalBindingAt(ctx, m[1], start);
+    if (lhs?.decl?.nameStart === start || /\.\s*$/.test(ctx.mask.slice(0, start))) continue;
+    if (/^\s*(?:[.[]|\?\.)/.test(ctx.mask.slice(pos + m[2].length))) continue;
+    addEdge(identity(lhs), m[1], m[2], pos);
+  }
   let changed = true;
-  let guard = 0;
-  while (changed && guard++ < 4) {
+  while (changed) {
     changed = false;
-    // 1. Variable declarations initialized from any tracked binding (`const|let|var alias = opts`)
-    for (const decl of ctx.decls) {
-      if (decl.isDestructured || decl.uninitialized || decl.index < scanStart || decl.end > at) continue;
-      if (trackedBindings.has(decl.index)) continue;
-      const rhs = stripTypeAssertion(decl.expression);
-      if (!isIdentifier(rhs) || !trackedNames.has(rhs)) continue;
-      const rhsBinding = resolveLexicalBindingAt(ctx, rhs, decl.index);
-      if (rhsBinding && rhsBinding.kind === 'decl' && trackedBindings.has(rhsBinding.declIndex)) {
-        trackedBindings.set(decl.index, decl.name);
-        trackedNames.add(decl.name);
-        changed = true;
-      }
-    }
-    // 2. Reassignments into an existing variable (`alias = opts`)
-    const nameAlt = [...trackedNames].map(escapePattern).join('|');
-    const assignRe = new RegExp(`(?<![.\\w$])(${identifier})\\s*=(?!=|>)\\s*(${nameAlt})(?![.\\w$])`, 'g');
-    for (const m of sliceMask.matchAll(assignRe)) {
-      const absPos = scanStart + m.index;
-      const lhsBinding = resolveLexicalBindingAt(ctx, m[1], absPos);
-      const rhsBinding = resolveLexicalBindingAt(ctx, m[2], absPos);
-      if (lhsBinding?.kind === 'decl' && rhsBinding?.kind === 'decl'
-        && trackedBindings.has(rhsBinding.declIndex) && !trackedBindings.has(lhsBinding.declIndex)) {
-        trackedBindings.set(lhsBinding.declIndex, m[1]);
-        trackedNames.add(m[1]);
-        changed = true;
-      }
+    for (const edge of edges) {
+      if (!tracked.has(edge.from)) continue;
+      aliasUses.add(edge.pos);
+      if (tracked.has(edge.lhs)) continue;
+      tracked.add(edge.lhs);
+      trackedNames.add(edge.name);
+      changed = true;
     }
   }
-  return { trackedBindings, trackedNames };
+  const includes = binding => tracked.has(identity(binding));
+  return { includes, trackedNames, aliasUses };
 }
 
-// Monotonic fail-closed mutation analysis for an options/props object:
-// Mutations ONLY ADD possible candidates (never erase or downgrade an earlier write),
-// bound by lexical `declIndex` across the enclosing extent so conditional rebinding, `var` aliases,
-// and closures defined before `decl` never drop writes while unrelated shadowed declarations never interfere.
-function inspectObjectMutations(ctx, decl, at, propName) {
+// Must-alias is a different query. Every link must have a stable initializer
+// at its use. Never use a may-alias edge to prove the identity of a read.
+function stableObjectRoot(ctx, name, at) {
+  const seen = new Set();
+  while (isIdentifier(name)) {
+    const decl = visibleDeclaration(ctx, name, at);
+    if (!decl || seen.has(decl)) return null;
+    seen.add(decl);
+    name = stripTypeAssertion(decl.expression);
+    if (!isIdentifier(name)) return decl;
+    at = decl.index;
+  }
+  return null;
+}
+
+function objectReferences(ctx, decl, at) {
+  const { start, end } = bindingExtentForDecl(ctx, decl);
+  const aliases = collectObjectAliasBindings(ctx, decl, start, end);
+  const useScope = enclosingFunctionScopeAt(ctx, at);
+  const refs = [];
+  for (const ref of references(ctx, aliases.trackedNames, start, end)) {
+    if (!aliases.includes(ref.binding) || aliases.aliasUses.has(ref.pos)) continue;
+    // A function declared below the call can be invoked above it.
+    if (ref.pos >= at && enclosingFunctionScopeAt(ctx, ref.pos) === useScope) continue;
+    refs.push(ref);
+  }
+  return { start, refs, includes: aliases.includes };
+}
+
+function isHeaderCapture(ref, opts) {
+  return opts && opts.index < ref.pos && ref.pos < opts.end
+    && (/(?:^|[{,])\s*headers\s*:\s*\(*$/.test(ref.before)
+      || (ref.name === 'headers' && /[{,]$/.test(ref.before) && /^[,}]/.test(ref.after)));
+}
+
+// Union mutations across all possible aliases, including closures defined
+// before the declaration. Unknown escapes invalidate positive evidence.
+function inspectObjectMutations(ctx, decl, at, propName, opts) {
   if (!decl || decl.end >= at) return [];
-  const scanStart = bindingExtentForDecl(ctx, decl).start;
+  const { start: scanStart, refs, includes } = objectReferences(ctx, decl, at);
   const slice = ctx.runtimeSource.slice(scanStart, at);
-  const sliceMask = ctx.runtimeMask.slice(scanStart, at);
-  const { trackedBindings, trackedNames } = collectObjectAliasBindings(ctx, decl, scanStart, at);
-  const aliasAlt = [...trackedNames].map(escapePattern).join('|');
   const targetLower = propName.toLowerCase();
   const events = [];
-
-  // 1. Property assignments: `options.method = 'POST'` / `alias['method'] = 'POST'`
-  const propAssignRe = new RegExp(`(?<![.\\w$])(${aliasAlt})(?:\\s*\\.\\s*(${identifier})|\\s*\\[\\s*([^\\]]+)\\s*\\])\\s*=(?!=|>)`, 'g');
-  for (const match of sliceMask.matchAll(propAssignRe)) {
-    const absPos = scanStart + match.index;
-    const binding = resolveLexicalBindingAt(ctx, match[1], absPos);
-    if (!binding || binding.kind !== 'decl' || !trackedBindings.has(binding.declIndex)) continue;
-    const rawKey = match[2] ?? resolveStringExpression(ctx, slice.slice(match.index, match.index + match[0].length).match(/\[([^\]]+)\]/)?.[1] ?? '', absPos);
-    const rhsStart = match.index + match[0].length;
-    const rhsEnd = expressionEnd(slice, sliceMask, rhsStart);
-    const rhs = slice.slice(rhsStart, rhsEnd).trim();
-    if (!rawKey) {
-      events.push({ index: match.index, candidate: { state: 'unresolved', expr: rhs, at: absPos } });
-    } else if (rawKey.toLowerCase() === targetLower) {
-      events.push({ index: match.index, candidate: { state: 'found', expr: rhs, at: scanStart + rhsStart } });
+  const mutators = calls(slice, 'Object\\.(?:assign|definePropert(?:y|ies))|Reflect\\.set');
+  const localTargets = new Set();
+  for (const call of mutators) {
+    const arg = call.args[0];
+    if (!arg || !isIdentifier(unwrap(arg))) continue;
+    const open = slice.indexOf('(', call.index);
+    // Object.assign/defineProperty return the target. A consumed result
+    // creates another possible escape even when the source is empty.
+    if (call.name !== 'Reflect.set' && (!startsStandaloneStatement(slice.slice(0, call.index))
+      || !/^(?:[ \t]*(?:;|}|$)|\s*\n\s*[A-Za-z_$])/.test(slice.slice(call.end)))) continue;
+    localTargets.add(scanStart + slice.indexOf(unwrap(arg), open + 1));
+  }
+  for (const ref of refs) {
+    const { keys, pos, operator, cursor, before, after } = ref;
+    const unknown = () => events.push({ index: pos - scanStart, candidate: { state: 'unresolved', expr: null, at: pos } });
+    if (!keys.length) {
+      if (operator || isPropertyKey(ref) || isHeaderCapture(ref, opts)) continue;
+      if (localTargets.has(pos)) continue;
+      if (/\bnew\s+Headers\s*\($/.test(before) && targetLower === 'x-make-target') continue;
+      unknown();
+      continue;
     }
+    if (keys.length !== 1 || (keys[0] && keys[0].toLowerCase() !== targetLower)) continue;
+    if (!operator) {
+      if (/\bdelete$/.test(before) || /^(?:\+\+|--)/.test(after) || /^[,}\]]/.test(after)) unknown();
+      continue;
+    }
+    if (!keys[0] || !['=', '&&=', '||=', '??='].includes(operator)) {
+      unknown();
+      continue;
+    }
+    const rhsStart = ctx.runtimeMask.indexOf(operator, cursor) + operator.length;
+    const rhsEnd = initializerEnd(ctx.runtimeSource, ctx.runtimeMask, rhsStart);
+    const rhs = ctx.runtimeSource.slice(rhsStart, rhsEnd).trim();
+    events.push({ index: pos - scanStart, candidate: { state: 'found', expr: rhs, at: rhsStart } });
   }
 
-  // 2. `Object.assign(options, ...)` / `Object.assign(alias, ...)`
-  for (const call of calls(slice, 'Object\\.assign')) {
+  // Direct mutators add candidates even when their result also escapes.
+  for (const call of mutators) {
     const targetName = unwrap(call.args[0] ?? '');
     const absPos = scanStart + call.index;
     const binding = resolveLexicalBindingAt(ctx, targetName, absPos);
-    if (!binding || binding.kind !== 'decl' || !trackedBindings.has(binding.declIndex)) continue;
-    for (const srcArg of call.args.slice(1)) {
-      const resolved = extractObjectPropertyCandidates(ctx, srcArg, propName, absPos);
-      for (const cand of resolved) {
-        if (cand.state === 'found' || cand.state === 'unresolved') {
-          events.push({ index: call.index, candidate: cand });
+    if (!includes(binding)) continue;
+    if (call.name === 'Object.assign') {
+      for (const srcArg of call.args.slice(1)) {
+        const resolved = extractObjectPropertyCandidates(ctx, srcArg, propName, absPos);
+        for (const candidate of resolved) {
+          if (candidate.state !== 'missing') events.push({ index: call.index, candidate });
         }
       }
+      continue;
     }
-  }
-
-  // 3. `Reflect.set(alias, prop, value)` and `Object.defineProperty/defineProperties(alias, ...)`
-  for (const call of calls(slice, '(?:Reflect\\.set|Object\\.defineProperty|Object\\.defineProperties)')) {
-    const targetName = unwrap(call.args[0] ?? '');
-    const absPos = scanStart + call.index;
-    const binding = resolveLexicalBindingAt(ctx, targetName, absPos);
-    if (!binding || binding.kind !== 'decl' || !trackedBindings.has(binding.declIndex)) continue;
     if (call.name === 'Reflect.set') {
       const key = resolveStringExpression(ctx, call.args[1], absPos);
       if (!key) {
@@ -1249,7 +1316,7 @@ function inspectObjectMutations(ctx, decl, at, propName) {
 
 // Resolve ALL possible values for a property on an object expression following JavaScript
 // left-to-right override order + monotonic fail-closed mutation union up to `mutateUntilAt`.
-function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 0, mutateUntilAt = at) {
+function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 0, mutateUntilAt = at, opts = null) {
   if (depth > 5) return [{ state: 'unresolved', expr: null, at }];
   const resolved = resolveObjectExpressionWithDecl(ctx, rawObjExpr, at, depth);
   if (!resolved.expr) return [{ state: 'unresolved', expr: null, at }];
@@ -1321,7 +1388,7 @@ function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 
   // Monotonic post-declaration mutations up to consumption point `mutateUntilAt`:
   // ALWAYS union (never let a mutation erase an earlier write!)
   if (resolved.decl) {
-    const events = inspectObjectMutations(ctx, resolved.decl, Math.max(at, mutateUntilAt), propName);
+    const events = inspectObjectMutations(ctx, resolved.decl, Math.max(at, mutateUntilAt), propName, opts);
     for (const ev of events) {
       current = [...current, ev.candidate];
     }
@@ -1486,37 +1553,20 @@ function extractTargetFromOptions(ctx, optionsExpr, at) {
       hasTargetUnresolved = true;
     }
   }
-  if (hasTargetUnresolved) return { state: 'unresolved', value: null, decl: null };
-  if (foundReadTarget) return foundReadTarget;
 
   const headersCands = extractObjectPropertyCandidates(ctx, optionsExpr, 'headers', at);
   let hasHeadersUnresolved = false;
   let foundHeaderRead = null;
 
-  // Check if the options object itself had nested mutations on `.headers` (`Object.assign(opts.headers, extra)`,
-  // `opts.headers['X-Make-Target'] = ...`, `Reflect.set(opts.headers, ...)`, `opts.headers.set(...)`) before `at`!
-  const resolvedOptsObj = resolveObjectExpressionWithDecl(ctx, optionsExpr, at);
-  if (resolvedOptsObj.decl && resolvedOptsObj.decl.end < at) {
-    const { trackedBindings: optBindings, trackedNames: optNames } = collectObjectAliasBindings(ctx, resolvedOptsObj.decl, resolvedOptsObj.decl.end, at);
-    const optAlt = [...optNames].map(escapePattern).join('|');
-    const afterOptsSlice = ctx.runtimeSource.slice(resolvedOptsObj.decl.end, at);
-    const afterOptsMask = ctx.runtimeMask.slice(resolvedOptsObj.decl.end, at);
-    const nestedHdrMutRe = new RegExp(
-      `(?:(?<![.\\w$])(${optAlt})\\s*(?:\\.\\s*headers|\\[\\s*['"\`]headers['"\`]\\s*\\])\\s*(?:(?:\\.\\s*${identifier}|\\[[^\\]]+\\])\\s*=(?!=|>)|\\.\\s*(?:set|append|delete)\\s*\\())`
-      + `|(?:\\b(?:Object\\.assign|Reflect\\.set|Object\\.defineProperty|Object\\.defineProperties)\\s*\\(\\s*(${optAlt})\\s*(?:\\.\\s*headers|\\[\\s*['"\`]headers['"\`]\\s*\\]))`,
-      'g',
-    );
-    for (const m of afterOptsMask.matchAll(nestedHdrMutRe)) {
-      const optName = m[1] ?? m[2];
-      const absPos = resolvedOptsObj.decl.end + m.index;
-      const b = resolveLexicalBindingAt(ctx, optName, absPos);
-      if (b?.kind === 'decl' && optBindings.has(b.declIndex)) {
-        const stmtSlice = afterOptsSlice.slice(m.index, Math.min(afterOptsSlice.length, m.index + 240));
-        if (MAKE_WRITE_TARGET_HINT_RE.test(stmtSlice)) {
-          return { state: 'write', value: stmtSlice.match(MAKE_WRITE_TARGET_HINT_RE)[0], decl: null };
-        }
-        hasHeadersUnresolved = true;
-      }
+  // The header object may escape through any options alias. Even a
+  // computed key might select headers. Only direct replacement is already
+  // accounted for by the property candidates above.
+  const opts = resolveObjectExpressionWithDecl(ctx, optionsExpr, at).decl;
+  if (opts) {
+    for (const ref of objectReferences(ctx, opts, at).refs) {
+      if (!ref.keys.length || (ref.keys[0] !== null && ref.keys[0] !== 'headers')) continue;
+      if (ref.keys.length === 1 && ref.operator) continue;
+      hasHeadersUnresolved = true;
     }
   }
 
@@ -1530,11 +1580,11 @@ function extractTargetFromOptions(ctx, optionsExpr, at) {
     // mutations up to consumption point `at`) from `new Headers()` instances mutated via `.set()` / `.append()`.
     const resolvedHdrObj = resolveObjectExpressionWithDecl(ctx, hCand.expr, hCand.at);
     if (resolvedHdrObj.expr) {
-      const makeTargetCands = extractObjectPropertyCandidates(ctx, hCand.expr, 'x-make-target', hCand.at, 0, at);
+      const makeTargetCands = extractObjectPropertyCandidates(ctx, hCand.expr, 'x-make-target', hCand.at, 0, at, opts);
       for (const mt of makeTargetCands) {
-        if (mt.state === 'unresolved') {
+        if (mt.state !== 'found') {
           hasHeadersUnresolved = true;
-        } else if (mt.state === 'found') {
+        } else {
           const cls = classifyTargetExpr(ctx, mt.expr, mt.at);
           if (cls.state === 'write') return cls;
           if (cls.state === 'unresolved') hasHeadersUnresolved = true;
@@ -1544,24 +1594,16 @@ function extractTargetFromOptions(ctx, optionsExpr, at) {
       continue;
     }
 
-    const hdrName = unwrap(hCand.expr);
+    const hdrName = stripTypeAssertion(hCand.expr);
     if (isIdentifier(hdrName)) {
       const hdrBinding = resolveLexicalBindingAt(ctx, hdrName, hCand.at);
-      // Trace alias chain back to root declaration (`const headers = new Headers(); const h = headers;`)
-      // so mutations on BOTH `headers` and `h` are inspected together!
-      let rootHdrDecl = hdrBinding?.kind === 'decl' && !hdrBinding.decl.isDestructured && !hdrBinding.decl.uninitialized
-        ? hdrBinding.decl
-        : null;
-      let hops = 0;
-      while (rootHdrDecl && hops++ < 6) {
-        const rhsId = stripTypeAssertion(rootHdrDecl.expression);
-        if (!isIdentifier(rhsId)) break;
-        const prev = visibleDeclaration(ctx, rhsId, rootHdrDecl.index);
-        if (!prev) break;
-        rootHdrDecl = prev;
-      }
-      const hdrRhs = rootHdrDecl ? unwrap(rootHdrDecl.expression) : '';
-      const isHeadersCtor = Boolean(rootHdrDecl && /^new\s+Headers\s*\(/.test(hdrRhs));
+      const rootHdrDecl = stableObjectRoot(ctx, hdrName, hCand.at);
+      const hdrRhs = rootHdrDecl ? stripTypeAssertion(rootHdrDecl.expression) : '';
+      const isHeadersCtor = /^new\s+Headers\s*\(/.test(hdrRhs)
+        && closingIndex(hdrRhs, hdrRhs.indexOf('(')) === hdrRhs.length - 1
+        && !resolveLexicalBindingAt(ctx, 'Headers', rootHdrDecl.index);
+      // Each possible Headers instance must supply its own proof.
+      let instanceRead = null;
       let ctorInitUnresolved = false;
       if (isHeadersCtor) {
         const openP = hdrRhs.indexOf('(');
@@ -1574,7 +1616,7 @@ function extractTargetFromOptions(ctx, optionsExpr, at) {
               const cls = classifyTargetExpr(ctx, mt.expr, mt.at);
               if (cls.state === 'write') return cls;
               if (cls.state === 'unresolved') ctorInitUnresolved = true;
-              else if (cls.state === 'read') foundHeaderRead = cls;
+              else if (cls.state === 'read') instanceRead = cls;
             } else if (mt.state === 'unresolved') {
               ctorInitUnresolved = true;
             }
@@ -1583,50 +1625,47 @@ function extractTargetFromOptions(ctx, optionsExpr, at) {
       }
       // Only a verified local `new Headers(...)` instance can supply positive read evidence;
       // unbound/parameter headers may still report definite writes on the SAME binding, never positive read proof!
-      const scanStart = rootHdrDecl
-        ? bindingExtentForDecl(ctx, rootHdrDecl).start
-        : (hdrBinding?.kind === 'param' ? hdrBinding.scope.bodyStart : Math.max(0, at - 600));
-      const slice = ctx.runtimeSource.slice(scanStart, at);
-      const { trackedBindings, trackedNames } = rootHdrDecl
-        ? collectObjectAliasBindings(ctx, rootHdrDecl, scanStart, at)
-        : { trackedBindings: null, trackedNames: new Set([hdrName]) };
-      const hdrAlt = [...trackedNames].map(escapePattern).join('|');
-      const setCalls = calls(slice, `(?:${hdrAlt})\\.(?:set|append)`);
-      let foundInSet = false;
+      const refs = rootHdrDecl ? objectReferences(ctx, rootHdrDecl, at).refs
+        : [...references(ctx, [hdrName], hdrBinding?.scope?.bodyStart ?? 0, at)]
+          .filter(ref => hdrBinding && sameBinding(hdrBinding, ref.binding));
       let anyUnresolvedSet = false;
-      for (const setCall of setCalls) {
-        const absPos = scanStart + setCall.index;
-        const recvName = setCall.name.split('.')[0];
-        const b = resolveLexicalBindingAt(ctx, recvName, absPos);
-        if (trackedBindings) {
-          if (!b || b.kind !== 'decl' || !trackedBindings.has(b.declIndex)) continue;
-        } else if (hdrBinding) {
-          if (!b || b.kind !== hdrBinding.kind || b.declIndex !== hdrBinding.declIndex) continue;
-        } else {
-          continue;
-        }
-        const hdrKey = resolveStringExpression(ctx, setCall.args[0], absPos)?.toLowerCase();
-        if (!hdrKey) {
+      for (const ref of refs) {
+        if (isHeaderCapture(ref, opts)) continue;
+        const [method] = ref.keys;
+        const call = ref.after.match(/^(?:\?\.\s*)?\(/);
+        if (ref.keys.length !== 1 || !call || !['set', 'append', 'delete', 'get', 'has'].includes(method)) {
           anyUnresolvedSet = true;
           continue;
         }
-        if (hdrKey === 'x-make-target') {
-          foundInSet = true;
-          const cls = classifyTargetExpr(ctx, setCall.args[1], absPos);
-          if (cls.state === 'write') return cls;
-          if (cls.state === 'unresolved') anyUnresolvedSet = true;
-          else if (cls.state === 'read' && isHeadersCtor) foundHeaderRead = cls;
+        if (method === 'get' || method === 'has') continue;
+        const open = ctx.runtimeMask.indexOf('(', ref.cursor);
+        const close = closingIndex(ctx.runtimeSource, open);
+        const args = splitTopLevel(ctx.runtimeSource.slice(open + 1, close), ',');
+        const key = resolveStringExpression(ctx, args[0], ref.pos)?.toLowerCase();
+        if (!key) { anyUnresolvedSet = true; continue; }
+        if (key !== 'x-make-target') continue;
+        const cls = classifyTargetExpr(ctx, args[1] ?? '', ref.pos);
+        if (cls.state === 'write') return cls;
+        // A conditional setter or a setter on a detached alias cannot prove
+        // the target of the consumed instance.
+        if (cls.state !== 'read' || !isHeadersCtor || method === 'delete'
+          || stableObjectRoot(ctx, ref.name, ref.pos) !== rootHdrDecl
+          || ref.pos >= at || enclosingFunctionScopeAt(ctx, ref.pos) !== enclosingFunctionScopeAt(ctx, at)
+          || !containsScope(scopeAt(ctx.mask, ref.pos), scopeAt(ctx.mask, at))
+          || !startsStandaloneStatement(ctx.runtimeMask.slice(0, ref.pos))) {
+          anyUnresolvedSet = true;
+        } else {
+          instanceRead = cls;
         }
       }
-      if (!isHeadersCtor || anyUnresolvedSet || ctorInitUnresolved || (!foundInSet && !foundHeaderRead)) {
-        hasHeadersUnresolved = true;
-      }
+      if (!isHeadersCtor || anyUnresolvedSet || ctorInitUnresolved || !instanceRead) hasHeadersUnresolved = true;
+      else foundHeaderRead = instanceRead;
     } else {
       hasHeadersUnresolved = true;
     }
   }
-  if (hasHeadersUnresolved) return { state: 'unresolved', value: null, decl: null };
-  if (foundHeaderRead) return foundHeaderRead;
+  if (hasHeadersUnresolved || hasTargetUnresolved) return { state: 'unresolved', value: null, decl: null };
+  if (foundHeaderRead || foundReadTarget) return foundHeaderRead ?? foundReadTarget;
   return { state: 'none', value: null, decl: null };
 }
 
@@ -1749,19 +1788,22 @@ function isProvenAgentRepoMethodCall(ctx, receiver, methodTail, at, provenAgentM
   // Resolve the EXACT innermost lexical binding of `receiver` at `at` so inner destructuring/const/param
   // shadows (`const { assistant } = other`) NEVER inherit an outer parameter's Agent repository type!
   const binding = resolveLexicalBindingAt(ctx, receiver, at);
-  if (!binding) return false;
+  if (!isStableBinding(ctx, receiver, binding, at)) return false;
+  const start = binding.scope?.bodyStart ?? binding.decl.end;
+  const end = binding.scope?.bodyEnd ?? bindingExtentForDecl(ctx, binding.decl).end;
+  for (const ref of references(ctx, [receiver], start, end)) {
+    if (!sameBinding(binding, ref.binding)) continue;
+    if (!ref.keys.length || ref.operator || /\bdelete$/.test(ref.before)) return false;
+  }
   let matchedClass = null;
   if (binding.kind === 'param') {
-    if (hasAnyAssignmentToTarget(ctx, receiver, binding.scope.bodyStart, at)) return false;
     const typeStr = binding.scope.paramTypes?.get(receiver)?.trim() ?? '';
     const m = typeStr.match(new RegExp(`^(?:Readonly<\\s*)?(?:Pick<\\s*)?(${identifier})(?:\\s*,\\s*['"][^'"]+['"](?:\\s*\\|\\s*['"][^'"]+['"])*\\s*>|\\s*>)?$`));
     if (m && provenAgentMethods.has(m[1])) matchedClass = m[1];
   } else if (binding.kind === 'decl') {
-    const decl = binding.decl;
-    if (!decl.isDestructured && !decl.uninitialized && (decl.kind === 'const' || !hasAnyAssignmentToTarget(ctx, receiver, decl.end, at))) {
-      const m = unwrap(decl.expression).match(new RegExp(`^new\\s+(${identifier})\\b`));
-      if (m && provenAgentMethods.has(m[1])) matchedClass = m[1];
-    }
+    const rhs = stripTypeAssertion(binding.decl.expression);
+    const m = rhs.match(/^new\s+([A-Za-z_$][\w$]*)\s*\(/);
+    if (m && closingIndex(rhs, m[0].length - 1) === rhs.length - 1 && provenAgentMethods.has(m[1])) matchedClass = m[1];
   }
   if (!matchedClass) return false;
   return Boolean(provenAgentMethods.get(matchedClass)?.has(methodTail));
@@ -2080,10 +2122,38 @@ function walkChainedRouteMethods(stripped, mask, startIndex) {
     if (mask[cursor] !== '(') break;
     const close = closingIndex(stripped, cursor);
     if (close < 0) break;
-    methods.push({ name: methodName, index: cursor });
+    methods.push({ name: methodName, index: cursor, end: close + 1 });
     cursor = close + 1;
   }
   return methods;
+}
+
+function startsStandaloneStatement(prefix) {
+  return /(?:^|[;{}])\s*$/.test(prefix)
+    || (/[)\]\w$]\s*\n\s*$/.test(prefix) && !/\b(?:if|while|for)\s*\([^;{}]*\)\s*$/.test(prefix));
+}
+
+function isRouterConstructor(expr) {
+  const rhs = unwrap(expr);
+  const ctor = rhs.match(/^(?:express\.)?Router\s*\(/);
+  return ctor && closingIndex(rhs, ctor[0].length - 1) === rhs.length - 1;
+}
+
+// Express chaining methods return the same router. Require a discarded
+// expression statement, including the entire chain, or an exact factory
+// return. Assignments, captures, nested returns and arguments all escape.
+function isExclusiveRouter(ctx, decl, start, end, returns = new Set()) {
+  if (decl.kind !== 'const' || !isRouterConstructor(decl.expression)) return false;
+  for (const ref of references(ctx, [decl.name], start, end)) {
+    if (ref.binding?.decl !== decl || returns.has(ref.pos)) continue;
+    const prefix = ctx.runtimeMask.slice(start, ref.pos);
+    if (!startsStandaloneStatement(prefix)) return false;
+    const chain = walkChainedRouteMethods(ctx.runtimeSource, ctx.runtimeMask, ref.pos + decl.name.length);
+    if (!chain.length || chain.some(m => !['use', 'get', 'head', 'options'].includes(m.name))) return false;
+    const suffix = ctx.runtimeMask.slice(chain.at(-1).end, end);
+    if (!/^\s*(?:;|}|$)/.test(suffix) && !/^\s*\n\s*[A-Za-z_$]/.test(suffix)) return false;
+  }
+  return true;
 }
 
 function collectAliasedMutationImports(ctx) {
@@ -2339,7 +2409,7 @@ export function auditServiceReadOnlySurface(serviceEntries) {
         if (decl) {
           declEnd = decl.end;
           if (/^(?:express\.)?Router\s*\(/.test(unwrap(decl.expression))) {
-            if (!isLocallyMountedDecl(decl.index)) safeRouterDeclIndices.add(decl.index);
+            if (!isLocallyMountedDecl(decl.index) && isExclusiveRouter(ctx, decl, 0, runtimeMask.length)) safeRouterDeclIndices.add(decl.index);
             continue;
           }
           const fnScope = ctx.paramScopes.find(s => s.headerStart >= decl.index && s.bodyEnd <= decl.end + 2);
@@ -2360,6 +2430,7 @@ export function auditServiceReadOnlySurface(serviceEntries) {
       const bodyMask = runtimeMask.slice(bodyStart, bodyEnd);
       const bodySrc = runtimeSource.slice(bodyStart, bodyEnd);
       const returnRouterIndices = new Set();
+      const returnUses = new Set();
       let hasNonRouterReturn = false;
       for (const retMatch of bodyMask.matchAll(/\breturn\s+/g)) {
         const absRet = bodyStart + retMatch.index;
@@ -2379,35 +2450,16 @@ export function auditServiceReadOnlySurface(serviceEntries) {
           && /^(?:express\.)?Router\s*\(/.test(unwrap(retBinding.decl.expression))
           && !isLocallyMountedDecl(retBinding.decl.index)) {
           returnRouterIndices.add(retBinding.decl.index);
+          returnUses.add(bodyStart + bodyMask.indexOf(retExpr, exprStart));
         } else {
           hasNonRouterReturn = true;
           break;
         }
       }
       if (!hasNonRouterReturn && returnRouterIndices.size > 0) {
-        // Non-escape invariant: EVERY occurrence of the returned `router` binding inside the factory body
-        // MUST be strictly one of: (1) its own `const router = Router()` declaration, (2) a safe member call
-        // (`router.use(...)` / `.get` / `.head` / `.options`), or (3) `return router;`.
-        // Any alias (`const second = router`), argument pass (`app.use('/records', router)`), or object/array
-        // capture immediately revokes the exclusive-safe-mount qualification!
-        for (const rDeclIdx of returnRouterIndices) {
-          const rDecl = ctx.decls.find(d => d.index === rDeclIdx);
-          if (!rDecl) continue;
-          const rRefRe = new RegExp(`(?<![.\\w$])${escapePattern(rDecl.name)}(?![\\w$])`, 'g');
-          let escaped = false;
-          for (const m of bodyMask.matchAll(rRefRe)) {
-            const absIdx = bodyStart + m.index;
-            if (absIdx >= rDecl.index && absIdx < rDecl.end) continue;
-            const b = resolveLexicalBindingAt(ctx, rDecl.name, absIdx);
-            if (!b || b.kind !== 'decl' || b.declIndex !== rDeclIdx) continue;
-            const before = bodyMask.slice(Math.max(0, m.index - 16), m.index);
-            const after = bodyMask.slice(m.index + rDecl.name.length);
-            if (/\breturn\s+$/.test(before) && /^\s*(?:;|\r?\n|$|\})/.test(after)) continue;
-            if (/^\s*(?:\?\.)?\.\s*(?:use|get|head|options)\s*\(/.test(after)) continue;
-            escaped = true;
-            break;
-          }
-          if (!escaped) safeRouterDeclIndices.add(rDeclIdx);
+        for (const index of returnRouterIndices) {
+          const decl = ctx.decls.find(d => d.index === index);
+          if (decl && isExclusiveRouter(ctx, decl, bodyStart, bodyEnd, returnUses)) safeRouterDeclIndices.add(index);
         }
       }
     }
@@ -2794,40 +2846,32 @@ function scanJsxWriteSurfaces(ctx) {
 }
 
 function isReactStateSetterAt(ctx, name, at) {
-  const scope = scopeAt(ctx.mask, at);
-  let latestUseStateIdx = -1;
-  const re = new RegExp(`\\bconst\\s*\\[\\s*${identifier}\\s*,\\s*${escapePattern(name)}\\s*\\]\\s*=\\s*(?:React\\.)?useState\\b`, 'g');
-  for (const match of ctx.mask.matchAll(re)) {
-    if (match.index < at && containsScope(scopeAt(ctx.mask, match.index), scope) && !isShadowedByParamAt(ctx, name, match.index, at)) {
-      latestUseStateIdx = match.index;
-    }
-  }
-  if (latestUseStateIdx < 0) return false;
-  // Reject if a later local declaration (including `const { setRowData } = table`) shadows the outer React setter!
-  const shadowedByInnerDecl = ctx.decls.some(d =>
-    d.name === name
-    && d.index > latestUseStateIdx
-    && d.end <= at
-    && containsScope(scopeAt(ctx.mask, d.index), scope));
-  return !shadowedByInnerDecl;
+  const decl = resolveLexicalBindingAt(ctx, name, at)?.decl;
+  if (!decl?.patternText?.startsWith('[') || decl.kind !== 'const') return false;
+  const slots = splitTopLevel(decl.patternText.slice(1, -1), ',');
+  return slots[1]?.trim() === name && /^(?:React\.)?useState\b/.test(decl.rhsExpr);
 }
 
 function collectAliasedCanvasSetters(ctx) {
-  // aliasName -> Set<declIndex> so renamed CanvasTable setters are scoped strictly to their lexical binding!
   const aliases = new Map();
   for (const decl of ctx.decls) {
-    if (!decl.isDestructured || !decl.patternText?.startsWith('{')) continue;
-    const inner = decl.patternText.slice(1, -1);
-    for (const entry of splitTopLevel(inner, ',')) {
-      const pair = splitTopLevel(splitTopLevel(entry.trim(), '=')[0].trim(), ':');
-      if (pair.length === 2) {
-        const key = pair[0].trim().replace(/^['"`]|['"`]$/g, '');
-        const alias = pair[1].trim();
-        if ((key === 'setRowData' || key === 'setCellData') && isIdentifier(alias)) {
-          if (!aliases.has(alias)) aliases.set(alias, new Set());
-          aliases.get(alias).add(decl.index);
-        }
-      }
+    if (!/set(?:Cell|Row)Data/.test(decl.patternText ?? decl.expression)) continue;
+    const member = stripTypeAssertion(decl.expression);
+    const direct = /^[A-Za-z_$][\w$]*(?:\s*\??\.\s*[A-Za-z_$][\w$]*)*\s*(?:\??\.\s*set(?:Cell|Row)Data|\[\s*['"]set(?:Cell|Row)Data['"]\s*\])$/.test(member);
+    const destructured = decl.patternText?.startsWith('{') && splitTopLevel(decl.patternText.slice(1, -1), ',').some(entry => {
+      const pair = splitTopLevel(splitTopLevel(entry.trim(), '=')[0], ':');
+      const key = pair[0].trim().replace(/^['"`]|['"`]$/g, '');
+      return (key === 'setCellData' || key === 'setRowData') && (pair[1]?.trim() ?? key) === decl.name;
+    });
+    if (!direct && !destructured) continue;
+    // The closure can copy a setter before calling it. Follow possible
+    // aliases, while keeping unrelated same-name functions independent.
+    const { start, end } = bindingExtentForDecl(ctx, decl);
+    const { includes } = collectObjectAliasBindings(ctx, decl, start, end);
+    for (const other of ctx.decls) {
+      if (!includes({ decl: other })) continue;
+      if (!aliases.has(other.name)) aliases.set(other.name, new Set());
+      aliases.get(other.name).add(other.index);
     }
   }
   return aliases;
@@ -2848,7 +2892,7 @@ export function auditUiReadOnlySurface(uiEntries) {
   const unproven = [];
 
   for (const ctx of contexts) {
-    const { file, stripped, runtimeSource, mask } = ctx;
+    const { file, stripped, runtimeSource, runtimeMask, mask } = ctx;
     const seen = new Set();
     const recordWrite = (index, kind, detail) => {
       const line = lineOf(stripped, index);
@@ -2973,7 +3017,25 @@ export function auditUiReadOnlySurface(uiEntries) {
     // while skipping unshadowed React `useState` setters and unrelated functions defining their own `commit`.
     const setterAliases = collectAliasedCanvasSetters(ctx);
     const setterNames = ['setCellData', 'setRowData', ...setterAliases.keys()].map(escapePattern).join('|');
-    for (const call of calls(runtimeSource, `(?:${identifier}\\??\\.)*(?:${setterNames})`)) {
+    const setterCalls = calls(runtimeSource, `(?:${identifier}\\??\\.)*(?:${setterNames})`);
+    for (const ref of references(ctx, new Set(['setCellData', 'setRowData', ...setterAliases.keys()]), 0, runtimeMask.length)) {
+      if (ref.keys.length || !ref.after.startsWith(')')) continue;
+      let start = ref.pos;
+      let end = ref.cursor;
+      while (start > 0 && /\s/.test(runtimeMask[start - 1])) start--;
+      while (start > 0 && runtimeMask[start - 1] === '(') {
+        const close = closingIndex(runtimeSource, start - 1);
+        if (close < end || runtimeMask.slice(end, close).trim()) break;
+        start--;
+        end = close + 1;
+        if (/^\s*(?:\?\.\s*)?\(/.test(runtimeMask.slice(end)) && !/[\w$.)\]]$/.test(runtimeMask.slice(0, start))) {
+          setterCalls.push({ name: ref.name, index: ref.pos, end });
+          break;
+        }
+        while (start > 0 && /\s/.test(runtimeMask[start - 1])) start--;
+      }
+    }
+    for (const call of setterCalls) {
       if (isMethodOrFunctionDeclaration(runtimeSource, ctx.runtimeMask, call)) continue;
       const tail = call.name.split('.').at(-1);
       if (tail !== 'setCellData' && tail !== 'setRowData') {

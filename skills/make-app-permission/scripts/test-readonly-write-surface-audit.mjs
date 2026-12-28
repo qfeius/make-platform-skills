@@ -681,3 +681,143 @@ test('R6 convergence: var hoisting, typed/ASI uninit decls, closure mutations, m
     source: `function f(table) { { var { setRowData: commit } = table; } commit(rows); }`,
   }])), 'WRITE', 'P1-7B var destructured setter across block');
 });
+
+function expectSurface(audit, source, expected, companions = []) {
+  const file = audit === auditUiReadOnlySurface ? 'apps/ui/src/app.tsx' : 'apps/service/src/app.ts';
+  const result = audit([...companions, { file, source }]);
+  const status = result.findings.length ? 'WRITE' : result.unproven.length ? 'REVIEW' : 'PASS';
+  assert.equal(status, expected, `${audit.name}: ${source}\n${JSON.stringify(result)}`);
+}
+
+function expectBoth(source, expected) {
+  for (const audit of [auditUiReadOnlySurface, auditServiceReadOnlySurface]) expectSurface(audit, source, expected);
+}
+
+test('R7 typed declarations, ASI and closure writes preserve may-alias candidates', () => {
+  for (const init of [
+    'const alias:\n RequestInit = opts',
+    'const alias: RequestInit\n = opts',
+    'let alias:\r\n Readonly<\n RequestInit\n >\n = ((opts))',
+    'const alias: RequestInit\n & { extra?: string }\n =\n opts',
+    'const unused = 0, alias: RequestInit = (opts)',
+    'let alias: RequestInit\nalias = (opts)',
+    'let alias; alias ??= ((opts))',
+    '{ var alias:\n RequestInit = opts; }',
+    'let alias; let a; let b; let c; let d; let e; alias=a; a=b; b=c; c=d; d=e; e=opts',
+  ]) {
+    const body = `const opts = {method:'GET'}; ${init}; alias.method = 'POST'; fetch('/records', opts);`;
+    expectBoth(`function send() { ${body} }`, 'WRITE');
+  }
+  for (const mutation of [
+    "const mutate = () => { opts.method = 'POST'; };",
+    "const mutate = () => opts['method'] = 'POST';",
+    "const mutate = async () => { const x = (opts); x . method &&= 'POST'; };",
+    "const mutate = function () { (opts).method = 'POST'; };",
+  ]) expectBoth(`function send() { ${mutation} const opts = {method:'GET'}; mutate(); fetch('/records',opts); }`, 'WRITE');
+  for (const escape of [
+    'const a = ok ? opts : other; a.method = "POST";',
+    'const a = Object.assign(opts, {}); a.method = "POST";',
+    'Object.assign(opts, {}).method = "POST";',
+    'Object.assign(opts as RequestInit, extra);',
+  ]) expectBoth("function send(){ const opts = {method:'GET'}; " + escape + " fetch('/records',opts); }", 'REVIEW');
+  expectBoth("function f() { const opts = {method:'GET'}; run(); fetch('/records',opts); function run(){ opts.method = 'POST'; } }", 'WRITE');
+  expectBoth("function f() { const opts = {method:'GET'}; const other = () => { var opts = {}; opts.method = 'POST'; }; fetch('/records',opts); }", 'PASS');
+  expectBoth("const opts = {method:'GET'}; const alias:\n RequestInit\n = opts; fetch('/records', alias);", 'PASS');
+  expectBoth("const opts = {method:'GET'}; mutate((opts)); fetch('/records',opts);", 'REVIEW');
+});
+
+test('R7 zero-parameter functions capture CanvasTable setters without leaking local var declarations', () => {
+  for (const body of [
+    'const save = () => ((commit))(rows); const {setRowData:commit} = table; save();',
+    'const save = () => commit(rows); const commit = table.setCellData; save();',
+    'const [data,setRowData] = useState(); function inner(){ const save=()=>setRowData(rows); const {setRowData}=table; save(); } inner();',
+    'const save = (): { ok:boolean } => { commit(rows); return {ok:true}; }; const {setRowData:commit} = table; save();',
+    'const save = () => { const copy = (commit); copy(rows); }; const {setRowData:commit} = table; save();',
+    'const save = () => commit(rows); const {setRowData:commit} = table; save();',
+    'const save = async () => { commit(rows); }; const {setCellData:commit} = table; save();',
+    'const {setRowData:commit} = table; const idle = () => { var commit = () => {}; }; commit(rows);',
+    'const {setRowData:commit} = table; const idle = function () { var commit = () => {}; }; commit(rows);',
+    'const {setRowData:commit} = table; f(commit => 1, () => commit(rows));',
+  ]) expectSurface(auditUiReadOnlySurface, `function run(table,rows){ ${body} }`, 'WRITE');
+  expectSurface(auditUiReadOnlySurface, 'function run(table){ const {setRowData:commit} = table; const idle = () => { var commit = () => {}; commit(); }; }', 'PASS');
+});
+
+test('R7 only discarded Express chains retain exclusive mount evidence', () => {
+  const mount = "import { makeRouter } from './router.js'; app.use('/agent/v1', makeRouter(app));";
+  for (const [stmt, status] of [
+    ["router.get('/health', check).head('/ping', check);", 'PASS'],
+    ["const second = router.use(mw); app.use('/records',second);", 'REVIEW'],
+    ["const second =\n router.get('/health', check); app.use('/records',second);", 'REVIEW'],
+    ["const second = router.use(mw).get('/',check); app.use('/records',second);", 'REVIEW'],
+    ["app.use('/records', router.head('/', check));", 'REVIEW'],
+    ["const obj = { second: router.options('/', check) }; app.use('/records',obj.second);", 'REVIEW'],
+    ["const leak = () => { return router; }; app.use('/records',leak());", 'REVIEW'],
+    ["const leak = () => router.use(mw); app.use('/records',leak());", 'REVIEW'],
+  ]) {
+    const source = `export function makeRouter(app) {
+      const router = Router();
+      router.use((req,res,next) => { if(req.method === 'POST') return save(req); next(); });
+      ${stmt}
+      return router;
+    }`;
+    expectSurface(auditServiceReadOnlySurface, mount, status, [{ file: 'apps/service/src/router.ts', source }]);
+  }
+});
+
+test('R7 path guards and Agent repository evidence require the original binding and object', () => {
+  const repo = { file: 'apps/service/src/repo.ts', source: "export class AgentRepo { request(ctx, req) { return this.gateway.fetchRaw(ctx, '/agent/v1/' + req.path, {method:req.method}); } }" };
+  for (const operator of ['&&=', '||=', '??=', '=']) {
+    const source = `function send(assistant: AgentRepo, other, req) {
+      assistant ${operator} other;
+      assistant.request(req.path, {method:'POST', target:'MakeService.CreateResource'});
+    }`;
+    expectSurface(auditServiceReadOnlySurface, source, 'WRITE', [repo]);
+    expectSurface(auditServiceReadOnlySurface, source.replace(`assistant ${operator} other;`, 'const idle = (assistant) => { assistant = other; };'), 'PASS', [repo]);
+  }
+  for (const change of [
+    "const alias = flag ? req : other; alias.url = '/records';",
+    "req.url &&= '/records';", "req . url ||= '/records';", "req['url'] ??= '/records';",
+    "(req.url) = '/records';", "req . url = '/records';", "req &&= other;",
+    "const copy = ((req)); copy.url = '/records';", "let copy; copy = (req); copy.url = '/records';",
+    "const copy = (req as Request); copy.url = '/records';", "mutate(req);",
+    "({ url: req . url } = other);", "Object.assign((req),other);",
+  ]) expectBoth(`function send(req,other){ if(!req.url.startsWith('/agent/v1/')) return; ${change} fetch(req.url,{method:'POST'}); }`, 'REVIEW');
+  expectBoth("function send(req){ if(!req . url . startsWith('/agent/v1/')) return; fetch(req . url,{method:'POST'}); }", 'PASS');
+  expectBoth("function send(req){ if(!req.url.startsWith('/agent/v1/')) return; run(); fetch(req.url,{method:'POST'}); function run(){req.url='/records';} }", 'REVIEW');
+  expectBoth("function send(req){ if(!req.url.startsWith('/agent/v1/')) return; const noop = (req) => { req.url = '/records'; }; fetch(req.url,{method:'POST'}); }", 'PASS');
+});
+
+test('R7 Headers reads require stable identities, writes follow every possible alias', () => {
+  expectBoth("const h = new Headers()\nh.set('X-Make-Target','MakeService.GetResource')\nfetch('/data/v1/record',{method:'POST',headers:h})", 'PASS');
+  const init = "const headers = new Headers(); headers.set('X-Make-Target','MakeService.GetResource');";
+  for (const [setup, status] of [
+    ['const h = (headers);', 'PASS'],
+    ['let h = headers; const idle = (h) => { h = other; };', 'PASS'],
+    ['let h = headers; h = other;', 'REVIEW'],
+    ['let h = headers; if (other) h = other;', 'REVIEW'],
+    ['let h = headers; h &&= other;', 'REVIEW'],
+    ['let h = headers; ({ h } = other);', 'REVIEW'],
+    ['let mid = headers; mid ||= other; const h = mid;', 'REVIEW'],
+    ['const h = headers; mutate(h);', 'REVIEW'],
+    ["const h = headers; h['delete']('X-Make-Target');", 'REVIEW'],
+    ["const h = headers; h . set('X-Make-Target',value);", 'REVIEW'],
+    ["const h = headers; h['set']('X-Make-Target','MakeService.CreateResource');", 'WRITE'],
+    ["const h = headers; const update = () => headers.set('X-Make-Target',value); update();", 'REVIEW'],
+  ]) expectBoth(`function send(other,value) { ${init} ${setup} fetch('/data/v1/record',{method:'POST',headers:h}); }`, status);
+  for (const set of [
+    "let h = headers; h = other; h.set('X-Make-Target','MakeService.GetResource');",
+    "if (ok) headers.set('X-Make-Target','MakeService.GetResource');",
+    "const unused = () => headers.set('X-Make-Target','MakeService.GetResource');",
+  ]) expectBoth(`function send(other,ok) { const headers = new Headers(); ${set} fetch('/data/v1/record',{method:'POST',headers}); }`, 'REVIEW');
+  for (const mutation of [
+    "Object.assign(opts['headers'], extra);", 'Reflect.set(opts["headers"], key, value);',
+    "const alias = (opts); alias['headers'][key] = extra;", "const h = opts.headers; Object.assign(h, extra);",
+    "opts['headers'].set(key, extra);", 'Object.defineProperty(opts.headers,key,extra);',
+    'Object.assign(opts[field],extra);',
+  ]) {
+    const setup = "const headers = {'X-Make-Target':'MakeService.GetResource'}; const opts = {method:'POST', headers};";
+    expectBoth(`function send(extra) { ${setup} ${mutation} fetch('/data/v1/record',opts); }`, 'REVIEW');
+    expectBoth(`function send(extra) { const run = () => { ${mutation} }; ${setup} run(); fetch('/data/v1/record',opts); }`, 'REVIEW');
+    expectBoth(`function send(extra) { function run(opts) { ${mutation} } ${setup} fetch('/data/v1/record',opts); }`, 'PASS');
+  }
+});

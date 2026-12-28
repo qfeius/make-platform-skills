@@ -1787,6 +1787,32 @@ try {
   write(path.join(validObjectHelpersRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
   assert.match(runAudit(validObjectHelpersRoot, { args: ['--config', 'readonly-audit.json'] }), /status: PASS/);
 
+  // R7: only the binding actually consumed by the helper can prove creation.
+  for (const [label, body, valid] of [
+    ['property', 'return evaluateField(a,e,f,other.k);', false],
+    ['generic-method', 'const obj = { run<T extends Map<string, number>>(k: T) { return evaluateField(a,e,f,k); } }; return obj.run(META_FIELD_READ);', false],
+    ['method', 'const obj = { run(k) { return evaluateField(a,e,f,k); } }; return obj.run(META_FIELD_READ);', false],
+    ['class', 'class C { async run(k: string) { return evaluateField(a,e,f,k); } } return new C().run(META_FIELD_READ);', false],
+    ['long-name', 'function evaluatePermissionForField(k) { return evaluateField(a,e,f,k); } return evaluatePermissionForField(META_FIELD_READ);', false],
+    ['destructured', 'const obj = { run({key:k}) { return evaluateField(a,e,f,k); } }; return obj.run({key:META_FIELD_READ});', false],
+    ['canonical-name', 'function run(DATA_RECORD_CREATE) { return evaluateField(a,e,f,DATA_RECORD_CREATE); } return run(META_FIELD_READ);', false],
+    ['var-hoist', 'function run() { if (a) { var k = META_FIELD_READ; } return evaluateField(a,e,f,k); } return run();', false],
+    ['method-capture', 'const obj = { run(other) { return evaluateField(a,e,f,k); } }; return obj.run(META_FIELD_READ);', true],
+    ['long-capture', 'function evaluatePermissionForField() { return evaluateField(a,e,f,k); } return evaluatePermissionForField();', true],
+  ]) {
+    const helper = "export function canCreateEntityField(a,e,f) { const k = 'data.record.create'; " + body + " }";
+    for (const [mode, files] of [['default', goodFiles], ['readonly', readOnlyFiles]]) {
+      const permissionModel = mode === 'default'
+        ? files.permissionModel.replace(/export function canCreateEntityField[^\n]+/, helper)
+        : files.permissionModel + '\n' + helper;
+      const fixture = createFixture('key-' + mode + '-' + label, { ...files, permissionModel });
+      write(path.join(fixture, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+      const args = mode === 'readonly' ? ['--config', 'readonly-audit.json'] : [];
+      const output = runAudit(fixture, { args, expectFailure: !valid });
+      assert.match(output, valid ? /status: PASS/ : /create_field_permission_key_missing/, label);
+    }
+  }
+
   // R8, R3/P1-08 & R4/P1-G: UI root containing ONLY type/ambient declarations, empty/type exports, directives, or JSON cannot obtain read-only qualification.
   for (const [label, filePath, content] of [
     ['type-only-ui', 'apps/ui/src/typings.ts', 'export type A = string;\n'],
@@ -1799,6 +1825,13 @@ try {
     ['ambient-declare-multiline-generic-readonly-ui', 'apps/ui/src/ambient-ro.ts', 'export declare const name: Readonly<\n  { a: string }\n>;\n'],
     ['ambient-declare-multiline-fn-generic-ui', 'apps/ui/src/ambient-fn.ts', 'export declare function f<T>\n  (x: T): T;\n'],
     ['ambient-declare-conditional-type-ui', 'apps/ui/src/ambient-cond.ts', 'export declare const x: string extends string ?\n  string : never;\n'],
+    ['ambient-break-export', 'apps/ui/src/ambient.ts', 'export\ndeclare function f(): void;'],
+    ['ambient-break-declare', 'apps/ui/src/ambient.ts', 'export declare\nfunction f(): void;'],
+    ['ambient-break-all', 'apps/ui/src/ambient.ts', 'export\r\n /* header */ declare\r\n function f<T>\n (a:T): T;'],
+    ['ambient-break-interface', 'apps/ui/src/ambient.ts', 'export\ndeclare\ninterface Model { a:string }'],
+    ['ambient-break-class', 'apps/ui/src/ambient.ts', 'export\ndeclare abstract\nclass Model { a:string }'],
+    ['ambient-break-const', 'apps/ui/src/ambient.ts', 'export\ndeclare\nconst name: string\nexport declare\nconst other: number'],
+    ['ambient-fn-type', 'apps/ui/src/ambient.ts', 'export declare const f:\n (x: string) => number;'],
     ['type-star-export-ui', 'apps/ui/src/star.ts', "export type * from './types';\n"],
     ['type-reexport-ui', 'apps/ui/src/reexport.ts', "export { type X } from './types';\n"],
     ['directive-only-ui', 'apps/ui/src/client.js', "'use client';\n"],
@@ -1811,6 +1844,17 @@ try {
     write(path.join(fakeUiRoot, 'apps/service/src/server.ts'), readOnlyFiles.service);
     write(path.join(fakeUiRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
     assert.match(runAudit(fakeUiRoot, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), /no_ui_source/);
+  }
+
+  for (const decl of ['export declare const x: string', 'export\ndeclare function f(): void', 'declare const fn: () => string']) {
+    const fixture = createFixture('ambient-plus-runtime', {
+      app: '', permissionModel: '', router: '', page: '', api: '',
+      service: readOnlyFiles.service,
+      sharedRuntime: [readOnlyFiles.app, readOnlyFiles.permissionModel, readOnlyFiles.router, readOnlyFiles.page, readOnlyFiles.api].join('\n'),
+    });
+    write(path.join(fixture, 'apps/ui/src/main.ts'), decl + '\n(() => { console.log(1); })();');
+    write(path.join(fixture, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+    assert.match(runAudit(fixture, { args: ['--config', 'readonly-audit.json'] }), /status: PASS/, decl);
   }
 
   // Proven context-hook canUse delegation in navigation passes when provider delegates to canUseEntityOperation.
