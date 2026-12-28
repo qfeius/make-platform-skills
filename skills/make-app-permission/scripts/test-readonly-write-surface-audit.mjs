@@ -577,3 +577,107 @@ test('R5 convergence: lexical bindings, monotonic alias closure, Agent proof nar
     source: `const headers = new Headers(); headers.set('X-Make-Target', 'MakeService.CreateResource'); fetch(unknownUrl, { method: 'POST', headers });`,
   }])), 'WRITE', 'P2-4 Headers.set write fails');
 });
+
+test('R6 convergence: var hoisting, typed/ASI uninit decls, closure mutations, multiline destructuring, router non-escape, Headers root/param/nested mutations, compact getters, and closure setters', () => {
+  const statusOf = (res) => (res.findings.length > 0 ? 'WRITE' : res.unproven.length > 0 ? 'REVIEW' : 'PASS');
+
+  // P1-1: var across blocks, typed uninitialized let, ASI uninitialized let, closure mutation defined before const
+  for (const [label, src] of [
+    ['var-across-block', `function send() { const opts = { method: 'GET' }; { var alias = opts; } alias.method = 'POST'; fetch('/records', opts); }`],
+    ['typed-uninit-let', `const opts = { method: 'GET' }; let alias: RequestInit; alias = opts; alias.method = 'POST'; fetch('/records', opts);`],
+    ['asi-uninit-let', `const opts = { method: 'GET' };\nlet alias\nalias = opts\nalias.method = 'POST'\nfetch('/records', opts)`],
+    ['closure-mut-before-const', `function send() { function mutate() { opts.method = 'POST'; } const opts = { method: 'GET' }; mutate(); fetch('/records', opts); }`],
+  ]) {
+    assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: src }])), 'WRITE', `UI P1-1 ${label}`);
+    assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: src }])), 'WRITE', `SVC P1-1 ${label}`);
+  }
+
+  // P1-2: multiline destructuring reassignment & renamed destructured param type mapping
+  const agentRepo = {
+    file: 'apps/service/src/make-client/assistant.ts',
+    source: `export class AgentRepo { async request(ctx, req, sig) { return this.gateway.fetchRaw(ctx, \`/agent/v1\${req.path}\`, { method: req.method }); } }`,
+  };
+  assert.equal(statusOf(auditServiceReadOnlySurface([agentRepo, {
+    file: 'apps/service/src/routes/assistant.ts',
+    source: `import type { AgentRepo } from '../make-client/assistant.js';
+      function send(assistant: AgentRepo, other, req) {
+        ({\n assistant\n } = other);
+        assistant.request(req.path, { method: 'POST', target: 'MakeService.CreateResource' });
+      }`,
+  }])), 'WRITE', 'P1-2A multiline destructuring reassignment');
+  assert.equal(statusOf(auditServiceReadOnlySurface([agentRepo, {
+    file: 'apps/service/src/routes/assistant.ts',
+    source: `import type { AgentRepo } from '../make-client/assistant.js';
+      function send({ other: assistant }: { other: Transport; assistant: AgentRepo }, req) {
+        assistant.request(req.path, { method: 'POST', target: 'MakeService.CreateResource' });
+      }`,
+  }])), 'WRITE', 'P1-2B renamed destructured param cannot inherit wrong property type');
+  assert.equal(statusOf(auditServiceReadOnlySurface([agentRepo, {
+    file: 'apps/service/src/routes/assistant.ts',
+    source: `import type { AgentRepo } from '../make-client/assistant.js';
+      function send({ client: assistant }: { client: AgentRepo }, ctx, req, sig) {
+        return assistant.request(ctx, req, sig);
+      }`,
+  }])), 'PASS', 'P1-2 legit renamed destructured AgentRepo still passes');
+
+  // P1-3: internal alias / escape of returned router revokes exclusive safe mount proof
+  for (const [label, extra] of [
+    ['const-alias', `const second = router; app.use('/records', second);`],
+    ['var-alias', `{ var second = router; } app.use('/records', second);`],
+    ['helper-escape', `mountExtra(router);`],
+    ['array-escape', `const list = [router]; app.use('/records', list[0]);`],
+  ]) {
+    assert.equal(statusOf(auditServiceReadOnlySurface([{
+      file: 'apps/service/src/routes/assistant.ts',
+      source: `export function createAssistantRouter(app) {
+        const router = Router();
+        router.use((req, res, next) => { if (req.method === 'POST') return save(req, res); next(); });
+        ${extra}
+        return router;
+      }`,
+    }, {
+      file: 'apps/service/src/app.ts',
+      source: `import { createAssistantRouter } from './routes/assistant.js';
+        app.use('/api/make/app/agent/v1', createAssistantRouter(app));`,
+    }])), 'REVIEW', `P1-3 ${label}`);
+  }
+
+  // P1-4: startsWith guard root destructuring, local alias (before/after), object-literal alias, and multiline property destructuring
+  for (const [label, src] of [
+    ['root-destructure', `function send(req, other) { if (!req.url.startsWith('/agent/v1/')) return; ({ req } = other); fetch(req.url, { method: 'POST' }); }`],
+    ['alias-after', `function send(req) { if (!req.url.startsWith('/agent/v1/')) return; const copy = req; copy.url = '/records'; fetch(req.url, { method: 'POST' }); }`],
+    ['alias-before', `function send(req) { const copy = req; if (!req.url.startsWith('/agent/v1/')) return; copy.url = '/records'; fetch(req.url, { method: 'POST' }); }`],
+    ['obj-alias', `function send(req) { if (!req.url.startsWith('/agent/v1/')) return; const { req: r } = { req }; r.url = '/records'; fetch(req.url, { method: 'POST' }); }`],
+    ['multiline-prop-destructure', `function send(req, other) { if (!req.url.startsWith('/agent/v1/')) return; ({\n url: req.url\n } = other); fetch(req.url, { method: 'POST' }); }`],
+  ]) {
+    assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: src }])), 'REVIEW', `UI P1-4 ${label}`);
+    assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: src }])), 'REVIEW', `SVC P1-4 ${label}`);
+  }
+
+  // P1-5: Headers alias reverse mutation, cross-function param headers, Object.assign(opts.headers, extra), compact get['method']()
+  assert.equal(statusOf(auditServiceReadOnlySurface([{
+    file: 'apps/service/src/a.ts',
+    source: `function send(value) { const headers = new Headers(); const h = headers; h.set('X-Make-Target', 'MakeService.GetResource'); headers.set('X-Make-Target', value); fetch('/data/v1/record', { method: 'POST', headers: h }); }`,
+  }])), 'REVIEW', 'P1-5.1 Headers alias reverse mutation');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{
+    file: 'apps/service/src/a.ts',
+    source: `function send(headers) { function other(headers) { headers.set('X-Make-Target', 'MakeService.GetResource'); } fetch('/data/v1/record', { method: 'POST', headers }); }`,
+  }])), 'REVIEW', 'P1-5.2 cross-function headers param cannot supply read proof');
+  const optsHdrMut = `function send(extra) { const headers = { 'X-Make-Target': 'MakeService.GetResource' }; const opts = { method: 'POST', headers }; Object.assign(opts.headers, extra); fetch('/data/v1/record', opts); }`;
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: optsHdrMut }])), 'REVIEW', 'UI P1-5.3 Object.assign(opts.headers)');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: optsHdrMut }])), 'REVIEW', 'SVC P1-5.3 Object.assign(opts.headers)');
+  const compactGetter = `fetch('/records', { get['method']() { return 'POST'; } });`;
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: compactGetter }])), 'REVIEW', 'UI P1-5.4 compact get[method]');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: compactGetter }])), 'REVIEW', 'SVC P1-5.4 compact get[method]');
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.tsx', source: `const p = { get['onCellEditCommit']() { return save; } }; const X = () => <CanvasTable {...p} />;` }])), 'WRITE', 'P1-5.4 compact JSX getter');
+
+  // P1-7: CanvasTable closure setter before const declaration & var destructured setter across blocks
+  assert.equal(statusOf(auditUiReadOnlySurface([{
+    file: 'apps/ui/src/a.tsx',
+    source: `function f(table) { function save() { commit(rows); } const { setRowData: commit } = table; save(); }`,
+  }])), 'WRITE', 'P1-7A closure setter before const decl');
+  assert.equal(statusOf(auditUiReadOnlySurface([{
+    file: 'apps/ui/src/a.tsx',
+    source: `function f(table) { { var { setRowData: commit } = table; } commit(rows); }`,
+  }])), 'WRITE', 'P1-7B var destructured setter across block');
+});

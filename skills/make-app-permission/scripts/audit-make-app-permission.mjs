@@ -94,9 +94,11 @@ function stripAmbientDeclareStatements(code) {
     const start = match.index + match[0].length - match[1].length;
     const kind = match[2];
     const isBlockKind = ['class', 'enum', 'namespace', 'module', 'global'].includes(kind);
+    const isFunctionKind = kind === 'function';
     let cursor = match.index + match[0].length;
     let depth = 0;
     let angleDepth = 0;
+    let seenFunctionParams = false;
     let lineStart = start;
     let lastNonEmptyLine = '';
     while (cursor < mask.length) {
@@ -109,8 +111,10 @@ function stripAmbientDeclareStatements(code) {
           continue;
         }
       }
-      if ('(['.includes(ch)) depth++;
-      else if (')]'.includes(ch)) depth = Math.max(0, depth - 1);
+      if ('(['.includes(ch)) {
+        if (isFunctionKind && ch === '(' && depth === 0 && angleDepth === 0) seenFunctionParams = true;
+        depth++;
+      } else if (')]'.includes(ch)) depth = Math.max(0, depth - 1);
       else if (ch === '<' && mask[cursor + 1] !== '=' && mask[cursor + 1] !== '<') angleDepth++;
       else if (ch === '>' && mask[cursor - 1] !== '=' && angleDepth > 0) angleDepth--;
       else if (depth === 0 && angleDepth === 0 && ch === ';') {
@@ -121,10 +125,11 @@ function stripAmbientDeclareStatements(code) {
         if (currentLine.trim().length > 0) lastNonEmptyLine = currentLine;
         const rest = mask.slice(cursor + 1);
         const nextNonEmpty = rest.match(/^[ \t]*(?:\r?\n[ \t]*)*([^\r\n]*)/)?.[1]?.trimStart() ?? '';
-        const continuesFromCurrent = /(?:[:=|&,<]|=>)$/.test(lastNonEmptyLine)
-          || /(?:^|[^.\w$])(?:extends|infer|keyof|typeof|readonly)$/.test(lastNonEmptyLine);
-        const continuesOnNext = /^(?:[|&?:[\].>]|\bextends\b)/.test(nextNonEmpty);
-        if (!continuesFromCurrent && !continuesOnNext) break;
+        const stillIncompleteHeader = isBlockKind || (isFunctionKind && !seenFunctionParams);
+        const continuesFromCurrent = /(?:[:=|&,<+?]|=>)$/.test(lastNonEmptyLine)
+          || /(?:^|[^.\w$])(?:extends|implements|infer|keyof|typeof|readonly|unique|asserts|is|new|abstract|async|function|class|enum|namespace|module|global|const|let|var)$/.test(lastNonEmptyLine);
+        const continuesOnNext = /^(?:[|&?:[\].>(]|\b(?:extends|implements|is)\b)/.test(nextNonEmpty);
+        if (!stillIncompleteHeader && !continuesFromCurrent && !continuesOnNext) break;
         lineStart = cursor + 1;
       }
       cursor++;
@@ -612,7 +617,7 @@ function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
         }
         bodyEnd = end;
       }
-    } else if (/\bfunction\b/.test(before)) {
+    } else if (/\b(?:function|catch)\b/.test(before)) {
       const braceIdx = tail.indexOf('{');
       if (braceIdx >= 0 && braceIdx < 80) {
         const openB = close + 1 + braceIdx;
@@ -666,23 +671,42 @@ function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
     return false;
   };
 
-  const matchesTokenOrAliasAt = (expr, atPos) => {
+  const matchesTokenOrAliasAt = (expr, exprAbsStart) => {
     const value = unwrap(expr);
     if (keyTokenRegex.test(value)) return true;
-    if (/^[A-Za-z_$][\w$]*$/.test(value) && resolvesAliasToKey(value, atPos)) return true;
-    // Also recognize token/alias nested in an argument container (e.g. `[DATA_RECORD_CREATE]` or `{ permissionKey: k }`)
+    const valueOffset = exprAbsStart + Math.max(0, expr.indexOf(value));
+    if (/^[A-Za-z_$][\w$]*$/.test(value) && resolvesAliasToKey(value, valueOffset)) return true;
+    // Also recognize token/alias nested in an argument container (e.g. `[DATA_RECORD_CREATE]` or `{ permissionKey: k }`),
+    // resolving each identifier at its ACTUAL source position so nested callback params `(k) => ...` / `k => ...` shadow cleanly!
     const argMask = maskJavaScriptNonCode(value);
     for (const idMatch of argMask.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
-      if (keyTokenRegex.test(idMatch[0]) || resolvesAliasToKey(idMatch[0], atPos)) return true;
+      const after = argMask.slice(idMatch.index + idMatch[0].length);
+      // Skip arrow parameter declarations (`k => ...`) and object property keys (`{ k: val }`)
+      if (/^\s*=>/.test(after)) continue;
+      const before = argMask.slice(0, idMatch.index);
+      if (/^\s*:(?!:)/.test(after) && /[{,]\s*$/.test(before)) continue;
+      // Skip parenthesized arrow/function parameter list headers (`(k) =>` / `function(k)`)
+      const idAbsPos = valueOffset + idMatch.index;
+      if (innerParamScopes.some(s => idAbsPos >= s.headerStart && idAbsPos < s.bodyStart)) continue;
+      if (keyTokenRegex.test(idMatch[0]) || resolvesAliasToKey(idMatch[0], idAbsPos)) return true;
     }
     const litMatch = value.match(/(['"`])(data\.record\.create|meta\.field\.(?:create|update))\1/);
     return Boolean(litMatch && keyTokenRegex.test(litMatch[0]));
   };
 
-  // 1. Direct non-diagnostic call arguments
-  if (calls(cleaned, identifier + '(?:\\.' + identifier + ')*').some(call =>
-    !isDiagnosticCallArgument(code.slice(0, call.index))
-    && call.args.some(arg => matchesTokenOrAliasAt(arg, call.index)))) {
+  // 1. Direct non-diagnostic call arguments (excluding `function run(k)` and method shorthand `run(k) {` declarations!)
+  if (calls(cleaned, identifier + '(?:\\.' + identifier + ')*').some(call => {
+    if (/\bfunction\s*\*?\s+$/.test(code.slice(Math.max(0, call.index - 24), call.index))) return false;
+    if (/^\s*(?::\s*[^={\n]{1,60})?\{/.test(code.slice(call.end))) return false;
+    if (isDiagnosticCallArgument(code.slice(0, call.index))) return false;
+    let argCursor = cleaned.indexOf('(', call.index) + 1;
+    return call.args.some(arg => {
+      const foundPos = argCursor > 0 ? cleaned.indexOf(arg, argCursor) : -1;
+      const argAbsPos = foundPos >= 0 ? foundPos : call.index;
+      if (foundPos >= 0) argCursor = foundPos + arg.length;
+      return matchesTokenOrAliasAt(arg, argAbsPos);
+    });
+  })) {
     return true;
   }
   // 2. Non-diagnostic comparisons (`===`/`!==`/`==`/`!=`) or direct `return` expressions
