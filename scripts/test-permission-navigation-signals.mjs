@@ -198,6 +198,9 @@ for (const [label, mutateShell, mutateProvider] of [
   ['provider fallback is empty object {} without explicit false (R13)', s => s, p => p.replace('{ canUse: () => false }', '{}')],
   ['consumer multiline destructuring from usePermission()\\n.other (R5)', s => s.replace('const permission = usePermission();', 'const { canUse } = usePermission()\n      .other;').replace('permission.canUse(', 'canUse('), p => p],
   ['consumer shadows META_ENTITY_READ via parameter (R5)', s => s.replace('export const AppShell = () =>', 'export const AppShell = (META_ENTITY_READ) =>'), p => p],
+  ['consumer shadows hook via destructuring alias { hook: usePermission } (R3/P1-06)', s => s.replace('export const AppShell = () =>', 'export const AppShell = ({ entities, hook: usePermission }) =>'), p => p],
+  ['consumer shadows META_ENTITY_READ via destructuring alias (R3/P1-06)', s => s.replace('export const AppShell = () =>', 'export const AppShell = ({ key: META_ENTITY_READ }) =>'), p => p],
+  ['provider shadows canUseEntityOperation via destructuring alias (R3/P1-06)', s => s, p => p.replace('export const PermissionProvider = ({ children }) =>', 'export const PermissionProvider = ({ children, fn: canUseEntityOperation }) =>')],
 ]) test(`context-hook canUse rejects: ${label}`, () => {
   assert.equal(navigationGate([entry(mutateShell(validShell), shellFile), entry(mutateProvider(validProvider), providerFile)]), false);
 });
@@ -237,6 +240,33 @@ test('R6: block-bodied arrow component conditional returns preserve main-branch 
     };
   `;
   assert.equal(navigationGate([entry(safeConditional, '/app/Page.tsx')]), true, 'safe nav in conditional branch must pass');
+
+  // R3/P1-06: catch blocks introduce lexical bindings without hijacking enclosing function return ownership.
+  const catchMixed = `
+    const Page = () => {
+      const filtered = entities.filter(e => canUseEntityOperation(access, e.key, META_ENTITY_READ));
+      try {
+        load();
+      } catch (e) {
+        return <EntityNavigation entities={entities} />;
+      }
+      return <EntityNavigation entities={filtered} />;
+    };
+  `;
+  assert.equal(navigationGate([entry(catchMixed, '/app/Page.tsx')]), false, 'raw nav in catch branch must fail');
+
+  const catchSafe = `
+    const Page = () => {
+      const filtered = entities.filter(e => canUseEntityOperation(access, e.key, META_ENTITY_READ));
+      try {
+        load();
+      } catch (e) {
+        return <EntityNavigation entities={filtered} />;
+      }
+      return null;
+    };
+  `;
+  assert.equal(navigationGate([entry(catchSafe, '/app/Page.tsx')]), true, 'safe nav in catch branch must pass');
 });
 
 test('R13: unrelated earlier arrow parameter does not shadow hook, external useMemo factory works, ambiguous .js/.tsx fails closed', () => {

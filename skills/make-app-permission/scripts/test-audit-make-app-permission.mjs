@@ -1762,6 +1762,8 @@ try {
     ['readonly-broken-object-method-helpers', { permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField(a, e, f) { return evaluateField(a, e, f, META_FIELD_READ); }, canUpdateEntityField(a, e, f) { return evaluateField(a, e, f, 'meta.field.update'); } };` }, /business_field_edit_uses_metadata_update/],
     ['readonly-commented-create-key', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(a, e, f) { /* DATA_RECORD_CREATE */ return evaluateField(a, e, f, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
     ['readonly-console-logged-create-key-R11', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(a, e, f) { console.log('data.record.create'); return evaluateField(a, e, f, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
+    ['readonly-unused-hint-string-create-key-R3-P2-03', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(a, e, f) { const hint = 'Expected DATA_RECORD_CREATE'; return evaluateField(a, e, f, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
+    ['readonly-destructured-param-broken-update-R3-P2-03', { permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canUpdateEntityField({ access }, e, f) { return evaluateField(access, e, f, META_FIELD_UPDATE); } };` }, /business_field_edit_uses_metadata_update/],
     ['readonly-sibling-method-cannot-supply-create-key-R11', { permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField(a, e, f) { return evaluateField(a, e, f, META_FIELD_READ); }, other() { return DATA_RECORD_CREATE; } };` }, /create_field_permission_key_missing/],
     ['readonly-create-fields-fallback', { service: `${readOnlyFiles.service}\nconst schema = { createFields: entity.createFields ?? fields };` }, /create_fields_fallback_to_visible_fields/],
     ['readonly-stringified-field-access', { permissionModel: readOnlyFiles.permissionModel.replace('normalizeFieldAccessStates(fieldAccess[fieldKey])', '[String(fieldAccess[fieldKey])]') }, /field_access_state_stringified/],
@@ -1771,17 +1773,20 @@ try {
     assert.match(runAudit(fixture, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), expectedFailure, name);
   }
 
-  // R11 positive check: sibling method with META_FIELD_UPDATE does NOT falsely fail valid canCreateEntityField.
+  // R11 & R3/P2-03 positive check: valid object helpers (including destructured params) pass without sibling bleed.
   const validObjectHelpersRoot = createFixture('readonly-valid-object-helpers-R11', {
     ...readOnlyFiles,
-    permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField(a, e, f) { return evaluateField(a, e, f, DATA_RECORD_CREATE); }, schema() { return META_FIELD_UPDATE; } };`,
+    permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField({ access }, e, f) { return evaluateField(access, e, f, DATA_RECORD_CREATE); }, schema() { return META_FIELD_UPDATE; } };`,
   });
   write(path.join(validObjectHelpersRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
   assert.match(runAudit(validObjectHelpersRoot, { args: ['--config', 'readonly-audit.json'] }), /status: PASS/);
 
-  // R8: UI root containing ONLY type declarations, empty `export {};`, or JSON cannot obtain read-only qualification.
+  // R8 & R3/P1-08: UI root containing ONLY type/ambient declarations, empty/type exports, directives, or JSON cannot obtain read-only qualification.
   for (const [label, filePath, content] of [
     ['type-only-ui', 'apps/ui/src/typings.ts', 'export type A = string;\n'],
+    ['ambient-declare-ui', 'apps/ui/src/ambient.ts', 'export declare const x: string;\n'],
+    ['type-reexport-ui', 'apps/ui/src/reexport.ts', "export { type X } from './types';\n"],
+    ['directive-only-ui', 'apps/ui/src/client.js', "'use client';\n"],
     ['empty-export-ui', 'apps/ui/src/index.js', 'export {};\n'],
     ['json-only-ui', 'apps/ui/src/data.json', '{}\n'],
   ]) {

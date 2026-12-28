@@ -57,6 +57,46 @@ function tags(source, mask) {
   });
 }
 
+function extractDestructuredBindingNames(patternText, names) {
+  const trimmed = patternText.trim().replace(/^\.\.\./, '').trim();
+  if (!trimmed) return;
+  if (trimmed.startsWith('{')) {
+    const close = closingIndex(trimmed, 0);
+    if (close < 0) return;
+    for (const entry of splitTopLevel(trimmed.slice(1, close), ',')) {
+      const item = entry.trim();
+      if (!item) continue;
+      if (item.startsWith('...')) {
+        const rest = item.slice(3).trim();
+        if (isIdentifier(rest)) names.add(rest);
+        continue;
+      }
+      const lhs = splitTopLevel(item, '=')[0].trim();
+      const colonParts = splitTopLevel(lhs, ':');
+      if (colonParts.length >= 2) {
+        extractDestructuredBindingNames(colonParts.slice(1).join(':').trim(), names);
+      } else if (isIdentifier(lhs)) {
+        names.add(lhs);
+      }
+    }
+    return;
+  }
+  if (trimmed.startsWith('[')) {
+    const close = closingIndex(trimmed, 0);
+    if (close < 0) return;
+    for (const entry of splitTopLevel(trimmed.slice(1, close), ',')) {
+      const item = entry.trim();
+      if (!item) continue;
+      const lhs = splitTopLevel(item.replace(/^\.\.\./, ''), '=')[0].trim();
+      extractDestructuredBindingNames(lhs, names);
+    }
+    return;
+  }
+  const beforeDefault = splitTopLevel(trimmed, '=')[0].trim();
+  const baseName = splitTopLevel(beforeDefault, ':')[0].trim().replace(/\?$/, '');
+  if (isIdentifier(baseName)) names.add(baseName);
+}
+
 function extractBindingNames(paramListText) {
   const names = new Set();
   for (const raw of splitTopLevel(paramListText, ',')) {
@@ -64,8 +104,7 @@ function extractBindingNames(paramListText) {
     if (!trimmed) continue;
     const beforeDefault = splitTopLevel(trimmed, '=')[0].trim();
     if (beforeDefault.startsWith('{') || beforeDefault.startsWith('[')) {
-      const inner = beforeDefault.replace(/:\s*[\s\S]+$/, '');
-      for (const m of inner.matchAll(new RegExp(`\\b(${id})\\b`, 'g'))) names.add(m[1]);
+      extractDestructuredBindingNames(beforeDefault, names);
       continue;
     }
     const name = splitTopLevel(beforeDefault, ':')[0].trim().replace(/\?$/, '');
@@ -74,7 +113,8 @@ function extractBindingNames(paramListText) {
   return names;
 }
 
-// Collect ALL function/method/arrow scopes with accurate body ranges and bound parameter names.
+// Collect ALL lexical binding scopes (functions, methods, arrows, AND `catch` blocks),
+// tagging `isFunction` separately so `catch` bindings shadow variables without hijacking `return` ownership.
 function collectFunctionScopes(source, mask) {
   const scopes = [];
   for (let i = 0; i < mask.length; i++) {
@@ -90,24 +130,25 @@ function collectFunctionScopes(source, mask) {
       if (mask[afterArrow] === '{') {
         const end = closingIndex(source, afterArrow);
         if (end >= 0) {
-          scopes.push({ headerStart: i, bodyStart: afterArrow, bodyEnd: end, isBlock: true, params: extractBindingNames(source.slice(i + 1, close)) });
+          scopes.push({ headerStart: i, bodyStart: afterArrow, bodyEnd: end, isBlock: true, isFunction: true, params: extractBindingNames(source.slice(i + 1, close)) });
         }
       } else {
         const end = expressionEnd(source, mask, afterArrow);
-        scopes.push({ headerStart: i, bodyStart: afterArrow, bodyEnd: end, isBlock: false, params: extractBindingNames(source.slice(i + 1, close)) });
+        scopes.push({ headerStart: i, bodyStart: afterArrow, bodyEnd: end, isBlock: false, isFunction: true, params: extractBindingNames(source.slice(i + 1, close)) });
       }
       continue;
     }
-    const isFuncOrMethod = /\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*(?:<[^>\n]*>\s*)?$/.test(before)
-      || /(?:^|[{,;\n])\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*$/.test(before)
-      || /\bcatch\s*$/.test(before);
+    const isCatch = /\bcatch\s*$/.test(before);
+    const isFuncOrMethod = isCatch
+      || /\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*(?:<[^>\n]*>\s*)?$/.test(before)
+      || /(?:^|[{,;\n])\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*$/.test(before);
     if (isFuncOrMethod) {
       const braceMatch = tail.match(/^\s*(?::\s*[^;={\n]{1,120})?\{/);
       if (braceMatch) {
         const openBrace = close + 1 + braceMatch[0].length - 1;
         const end = closingIndex(source, openBrace);
         if (end >= 0) {
-          scopes.push({ headerStart: i, bodyStart: openBrace, bodyEnd: end, isBlock: true, params: extractBindingNames(source.slice(i + 1, close)) });
+          scopes.push({ headerStart: i, bodyStart: openBrace, bodyEnd: end, isBlock: true, isFunction: !isCatch, params: extractBindingNames(source.slice(i + 1, close)) });
         }
       }
     }
@@ -117,11 +158,11 @@ function collectFunctionScopes(source, mask) {
     if (mask[afterArrow] === '{') {
       const end = closingIndex(source, afterArrow);
       if (end >= 0) {
-        scopes.push({ headerStart: match.index, bodyStart: afterArrow, bodyEnd: end, isBlock: true, params: new Set([match[1]]) });
+        scopes.push({ headerStart: match.index, bodyStart: afterArrow, bodyEnd: end, isBlock: true, isFunction: true, params: new Set([match[1]]) });
       }
     } else {
       const end = expressionEnd(source, mask, afterArrow);
-      scopes.push({ headerStart: match.index, bodyStart: afterArrow, bodyEnd: end, isBlock: false, params: new Set([match[1]]) });
+      scopes.push({ headerStart: match.index, bodyStart: afterArrow, bodyEnd: end, isBlock: false, isFunction: true, params: new Set([match[1]]) });
     }
   }
   return scopes;
@@ -167,7 +208,7 @@ function functions(source, mask) {
 function innermostBlockFunctionStart(context, at) {
   let best = null;
   for (const fn of context.allFunctionScopes) {
-    if (!fn.isBlock) continue;
+    if (!fn.isFunction || !fn.isBlock) continue;
     if (fn.bodyStart < at && at < fn.bodyEnd) {
       if (!best || fn.bodyStart > best.bodyStart) best = fn;
     }

@@ -358,6 +358,39 @@ try {
       ),
       /selected_write_row_malformed_poisons_read_snapshot/,
     ],
+    // R3/P1-07 regressions: MUST fail in BOTH default AND --read-only modes (zero dedup drop!)
+    [
+      'wildcard-read-grants-update',
+      correctAdapterSource.replace(
+        '    const wildcardKeyMatches = (actual, expected) => {',
+        "    const wildcardKeyMatches = (actual, expected) => {\n      if (actual === '*.record.read') return expected.startsWith('data.record.');",
+      ),
+      /operation_segment_permission_wildcard_allows/,
+    ],
+    [
+      'ignores-segment-read-wildcard',
+      correctAdapterSource.replace(
+        '    const wildcardKeyMatches = (actual, expected) => {',
+        "    const wildcardKeyMatches = (actual, expected) => {\n      if (actual === '*.record.read') return false;",
+      ),
+      /operation_segment_permission_wildcard_allows/,
+    ],
+    [
+      'data-record-wildcard-omits-read',
+      correctAdapterSource.replace(
+        '    const wildcardKeyMatches = (actual, expected) => {',
+        "    const wildcardKeyMatches = (actual, expected) => {\n      if (actual === 'data.record.*' && expected === 'data.record.read') return false;",
+      ),
+      /operation_record_wildcard_allows/,
+    ],
+    [
+      'global-wildcard-omits-read',
+      correctAdapterSource.replace(
+        '    const wildcardKeyMatches = (actual, expected) => {',
+        "    const wildcardKeyMatches = (actual, expected) => {\n      if (actual === '*.*.*' && expected === 'data.record.read') return false;",
+      ),
+      /operation_global_permission_wildcard_allows/,
+    ],
   ]) {
     assert.notEqual(source, correctAdapterSource, `${name} mutation must change fixture`);
     const adapterFile = writeAdapter(`${name}.mjs`, source);
@@ -366,7 +399,7 @@ try {
     assert.match(roResult.output, expectedFailure);
     const defaultResult = runSuite(adapterFile);
     assert.notEqual(defaultResult.status, 0, `${name} must also fail in default mode`);
-    if (name.startsWith('ignores-') || name === 'drops-valid-update-row-after-validation') {
+    if (!name.startsWith('readonly-')) {
       assert.match(defaultResult.output, expectedFailure);
     }
   }

@@ -1040,12 +1040,15 @@ const sharedReadCases = [
   }],
 ];
 
+// Default mode is a strict superset of --read-only mode: run all original 54 cases
+// first in their exact order, then run EVERY sharedReadCases entry unconditionally
+// (never dropping assertions by case-name deduplication).
 const existingCaseNames = new Set(cases.map(([name]) => name));
 const activeCases = readOnlyMode
   ? sharedReadCases
   : [
       ...cases,
-      ...sharedReadCases.filter(([name]) => !existingCaseNames.has(name)),
+      ...sharedReadCases.map(([name, fn]) => [existingCaseNames.has(name) ? `read_parity:${name}` : name, fn]),
     ];
 for (const [name, run] of activeCases) {
   try {

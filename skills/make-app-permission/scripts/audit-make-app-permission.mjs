@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { calls, codeMask as maskJavaScriptNonCode, identifier, stripComments, unwrap } from './permission-source-expressions.mjs';
+import { calls, closingIndex, codeMask as maskJavaScriptNonCode, identifier, skipTypeArguments, stripComments, unwrap } from './permission-source-expressions.mjs';
 import { runtimeSignals } from './permission-runtime-signals.mjs';
 import { navigationGate } from './permission-navigation-signals.mjs';
 import { auditCreatePayloads, defaultCreateCalls } from './create-payload-signals.mjs';
@@ -81,15 +81,53 @@ function isExecutableCodeFile(file) {
   return /\.(?:[cm]?[jt]s|[jt]sx|vue|svelte)$/i.test(file);
 }
 
+function stripAmbientDeclareStatements(code) {
+  const mask = maskJavaScriptNonCode(code);
+  const chars = code.split('');
+  const blank = (start, end) => {
+    for (let i = start; i < end; i++) {
+      if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+    }
+  };
+  const declRe = /(?:^|[;\n}])([ \t]*(?:export[ \t]+)?declare[ \t]+(?:abstract[ \t]+)?(?:const|let|var|function|class|enum|namespace|module|global)\b)/g;
+  for (const match of mask.matchAll(declRe)) {
+    const start = match.index + match[0].length - match[1].length;
+    let cursor = match.index + match[0].length;
+    let depth = 0;
+    while (cursor < mask.length) {
+      const ch = mask[cursor];
+      if (ch === '{') {
+        const close = closingIndex(code, cursor);
+        if (close >= 0) {
+          cursor = close + 1;
+          if (depth === 0) break;
+          continue;
+        }
+      }
+      if ('(['.includes(ch)) depth++;
+      else if (')]'.includes(ch)) depth = Math.max(0, depth - 1);
+      else if (depth === 0 && (ch === ';' || ch === '\n')) {
+        if (ch === ';') cursor++;
+        break;
+      }
+      cursor++;
+    }
+    blank(start, cursor);
+  }
+  return chars.join('');
+}
+
 function stripNonRuntimeTypeAndEmptyModuleSyntax(source, file) {
   let code = maskTypeDeclarations(stripComments(source ?? ''), file);
-  // Strip type-only import/export statements and empty module markers (`export {};`)
+  code = stripAmbientDeclareStatements(code);
+  // Strip type-only import/export statements, empty module markers (`export {};`), and module directive prologues
   code = code
     .replace(/\bimport\s+type\s+[\s\S]*?from\s*(['"])[^'"]+\1\s*;?/g, ' ')
     .replace(/\bimport\s*\{(?:\s*type\s+[^,}]+,?)+\s*\}\s*from\s*(['"])[^'"]+\1\s*;?/g, ' ')
     .replace(/\bexport\s+type\s*\{[^}]*\}(?:\s*from\s*(['"])[^'"]+\1)?\s*;?/g, ' ')
+    .replace(/\bexport\s*\{(?:\s*type\s+[^,}]+,?)+\s*\}(?:\s*from\s*(['"])[^'"]+\1)?\s*;?/g, ' ')
     .replace(/\bexport\s*\{\s*\}\s*;?/g, ' ')
-    .replace(/['"]use strict['"]\s*;?/g, ' ')
+    .replace(/['"](?:use strict|use client|use server)['"]\s*;?/g, ' ')
     .replace(/[;\s]+/g, '');
   return code;
 }
@@ -444,16 +482,23 @@ function stripDiagnosticCalls(source) {
 function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
   const cleaned = stripDiagnosticCalls(source);
   const code = maskJavaScriptNonCode(cleaned);
-  // 1. Direct call arguments (e.g. `canUseField(access, entity, field, DATA_RECORD_CREATE)`)
+  // 1. Direct non-diagnostic call arguments (e.g. `canUseField(access, entity, field, DATA_RECORD_CREATE)`)
   if (calls(cleaned, identifier + '(?:\\.' + identifier + ')*').some(call =>
     !isDiagnosticCallArgument(code.slice(0, call.index))
     && call.args.some(argument => keyTokenRegex.test(unwrap(argument))))) {
     return true;
   }
-  // 2. Non-diagnostic code expressions (e.g. `row.permissionKey === 'data.record.create'` or `const k = DATA_RECORD_CREATE`)
-  const tokenRe = /\b(?:DATA_RECORD_CREATE|META_FIELD_CREATE|META_FIELD_UPDATE)\b|(['"`])(?:data\.record\.create|meta\.field\.(?:create|update))\1/g;
-  for (const match of cleaned.matchAll(tokenRe)) {
+  // 2. Identifier constant tokens checked on string-masked `code` (so `'Expected DATA_RECORD_CREATE'` NEVER matches!)
+  for (const match of code.matchAll(/\b(?:DATA_RECORD_CREATE|META_FIELD_CREATE|META_FIELD_UPDATE)\b/g)) {
     if (keyTokenRegex.test(match[0]) && !isDiagnosticCallArgument(code.slice(0, match.index))) {
+      return true;
+    }
+  }
+  // 3. Exact quoted permission key literals ONLY in comparisons (`===`/`!==`/`==`/`!=`) or return expressions
+  const exactLiteralRe = /(?:===?|!==?|\breturn\b)\s*(['"`])(data\.record\.create|meta\.field\.(?:create|update))\1|(['"`])(data\.record\.create|meta\.field\.(?:create|update))\3\s*(?:===?|!==?)/g;
+  for (const match of cleaned.matchAll(exactLiteralRe)) {
+    const lit = match[2] ? `${match[1]}${match[2]}${match[1]}` : `${match[3]}${match[4]}${match[3]}`;
+    if (keyTokenRegex.test(lit) && !isDiagnosticCallArgument(code.slice(0, match.index))) {
       return true;
     }
   }
@@ -751,7 +796,7 @@ function hasEditableFieldsRuntimeConsumption(text) {
 function extractNamedFunctionSources(text, functionName) {
   const escapedName = functionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const declaration = new RegExp(
-    String.raw`(?:function\s+${escapedName}\b|(?:const|let|var)\s+${escapedName}\b|(?:^|[{,;\n]\s*)(?:(?:public|private|protected|static|readonly|async)\s+)*${escapedName}\s*(?:\([^)]*\)\s*(?::\s*[^={\n]+)?\{|:\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^={\n]+)?=>|:\s*(?:async\s*)?function\b))`,
+    String.raw`(?:function\s+${escapedName}\b|(?:const|let|var)\s+${escapedName}\b|(?:^|[{,;\n]\s*)(?:(?:public|private|protected|static|readonly|async)\s+)*${escapedName}\s*(?:\(|:\s*(?:async\s*)?(?:\(|[A-Za-z_$][\w$]*\s*=>|function\b)))`,
     'gm',
   );
   const sources = [];
@@ -765,10 +810,44 @@ function extractNamedFunctionSources(text, functionName) {
     // Avoid matching call expressions like `return canCreateEntityField(...)`
     if (/(?:return|await|new|\.)\s*$/.test(prefix)) continue;
 
-    // Start body search AFTER the function/method name so an enclosing object's `{` is never mistaken for the method body.
-    const afterName = nameIndex + functionName.length;
-    const arrowIndex = code.indexOf('=>', afterName);
-    const braceIndex = code.indexOf('{', afterName);
+    // Advance past `=` / `:`, optional `async` / `function`, optional `<...>`, AND balanced `(...)`
+    // parameter lists so destructured params like `canCreateEntityField({ access }, e, f) { ... }`
+    // never mistake `{ access }` for the function body!
+    let cursor = nameIndex + functionName.length;
+    while (cursor < code.length && /\s/.test(code[cursor])) cursor++;
+    if (code[cursor] === ':' && !/^\s*(?:async\s*)?(?:\(|[A-Za-z_$][\w$]*\s*=>|function\b)/.test(code.slice(cursor + 1))) {
+      // Type annotation on `const fn: Type = ...` -> advance to `=`
+      let depth = 0;
+      while (cursor < code.length) {
+        const ch = code[cursor];
+        if ('([{<'.includes(ch)) depth++;
+        else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+        else if (ch === '>' && code[cursor - 1] !== '=') depth = Math.max(0, depth - 1);
+        else if (depth === 0 && ch === '=' && code[cursor + 1] !== '>' && code[cursor + 1] !== '=') break;
+        cursor++;
+      }
+    }
+    if (code[cursor] === '=' || code[cursor] === ':') {
+      cursor++;
+      while (cursor < code.length && /\s/.test(code[cursor])) cursor++;
+    }
+    const kwMatch = code.slice(cursor).match(/^(?:(?:async|function)\s+)+/);
+    if (kwMatch) cursor += kwMatch[0].length;
+    if (code[cursor] === '<') {
+      const afterGeneric = skipTypeArguments(text, code, cursor);
+      if (afterGeneric >= 0) {
+        cursor = afterGeneric;
+        while (cursor < code.length && /\s/.test(code[cursor])) cursor++;
+      }
+    }
+    if (code[cursor] === '(') {
+      const closeParen = closingIndex(text, cursor);
+      if (closeParen < 0) continue;
+      cursor = closeParen + 1;
+    }
+
+    const arrowIndex = code.indexOf('=>', cursor);
+    const braceIndex = code.indexOf('{', cursor);
     const isArrow = arrowIndex >= 0 && (braceIndex < 0 || arrowIndex < braceIndex);
 
     if (isArrow) {
