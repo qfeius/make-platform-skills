@@ -1,13 +1,30 @@
 #!/usr/bin/env node
-// make-app-permission contract version: 0.4.4
+// make-app-permission contract version: 0.4.11
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const adapterPath = process.argv[2];
+const cliArgs = process.argv.slice(2);
+let adapterPath;
+let readOnlyMode = false;
+for (const arg of cliArgs) {
+  if (arg === '--read-only') {
+    readOnlyMode = true;
+  } else if (arg.startsWith('-')) {
+    console.error(`Unknown option: ${arg}`);
+    console.error('Usage: node permission-conformance-suite.mjs <adapter-module> [--read-only]');
+    process.exit(2);
+  } else if (!adapterPath) {
+    adapterPath = arg;
+  } else {
+    console.error('Expected one adapter module path');
+    console.error('Usage: node permission-conformance-suite.mjs <adapter-module> [--read-only]');
+    process.exit(2);
+  }
+}
 
 if (!adapterPath) {
-  console.error('Usage: node permission-conformance-suite.mjs <adapter-module>');
+  console.error('Usage: node permission-conformance-suite.mjs <adapter-module> [--read-only]');
   process.exit(2);
 }
 
@@ -20,15 +37,21 @@ try {
   process.exit(1);
 }
 
-const requiredFunctions = [
-  'normalizeAccess',
-  'canUseEntityOperation',
-  'canCreateEntityField',
-  'canReadEntityField',
-  'canUpdateEntityField',
-  'isCreateCapableField',
-  'isEditCapableField',
-];
+const requiredFunctions = readOnlyMode
+  ? [
+      'normalizeAccess',
+      'canUseEntityOperation',
+      'canReadEntityField',
+    ]
+  : [
+      'normalizeAccess',
+      'canUseEntityOperation',
+      'canCreateEntityField',
+      'canReadEntityField',
+      'canUpdateEntityField',
+      'isCreateCapableField',
+      'isEditCapableField',
+    ];
 
 for (const functionName of requiredFunctions) {
   if (typeof adapter[functionName] !== 'function') {
@@ -637,7 +660,276 @@ const cases = [
   }],
 ];
 
-for (const [name, run] of cases) {
+const readOnlyCases = [
+  ['operation_read_exact_allows', () => {
+    const current = access(permission('data.record.read'));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+  }],
+  ['named_entity_permission_does_not_leak', () => {
+    const current = access(permission('data.record.read'));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canUseEntityOperation(current, 'invoice', 'data.record.read'), false);
+  }],
+  ['entity_metadata_read_is_independent_from_record_read', () => {
+    const metadataOnly = access(permission('meta.entity.read'));
+    assert.equal(adapter.canUseEntityOperation(metadataOnly, 'order', 'meta.entity.read'), true);
+    assert.equal(adapter.canUseEntityOperation(metadataOnly, 'order', 'data.record.read'), false);
+
+    const recordsOnly = access(permission('data.record.read'));
+    assert.equal(adapter.canUseEntityOperation(recordsOnly, 'order', 'meta.entity.read'), false);
+    assert.equal(adapter.canUseEntityOperation(recordsOnly, 'order', 'data.record.read'), true);
+  }],
+  ['invalid_requested_identifiers_fail_closed', () => {
+    const current = access(
+      permission('*.*.*', { fieldAccess: { '*': 'readonly' }, resource: '*' }),
+    );
+    for (const entityKey of [undefined, null, 7, {}, [], '', '   ', '*']) {
+      assert.equal(adapter.canUseEntityOperation(current, entityKey, 'data.record.read'), false);
+      assert.equal(adapter.canReadEntityField(current, entityKey, 'title'), false);
+    }
+    for (const fieldKey of [undefined, null, 7, {}, [], '', '   ', '*']) {
+      assert.equal(adapter.canReadEntityField(current, 'order', fieldKey), false);
+    }
+  }],
+  ['operation_create_absent_must_deny', () => {
+    const current = access(permission('data.record.read'));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.create'), false);
+  }],
+  ['operation_record_wildcard_allows', () => {
+    const current = access(permission('data.record.*', { resource: APP_RESOURCE }));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+  }],
+  ['operation_global_permission_wildcard_allows', () => {
+    const current = access(permission('*.*.*', { resource: '*' }));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.field.read'), true);
+  }],
+  ['operation_segment_permission_wildcard_allows', () => {
+    const current = access(permission('*.record.read', { resource: APP_RESOURCE }));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.record.read'), false);
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.update'), false);
+  }],
+  ['operation_deny_wins', () => {
+    const current = access(
+      permission('data.record.*', { resource: APP_RESOURCE }),
+      permission('data.record.read', { effect: 'deny' }),
+    );
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+  }],
+  ['namespace_resource_wildcard_matches', () => {
+    const current = access(permission('data.record.read', {
+      resource: 'make://tenant-1/*/app/TestApp',
+    }));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+  }],
+  ['entity_resource_wildcard_matches', () => {
+    const current = access(permission('data.record.read', {
+      resource: `${APP_RESOURCE}/entity/*`,
+    }));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+  }],
+  ['parent_and_global_resources_match', () => {
+    const parentAccess = access(permission('data.record.read', { resource: APP_RESOURCE }));
+    const globalAccess = access(permission('meta.entity.read', { resource: '*' }));
+    assert.equal(adapter.canUseEntityOperation(parentAccess, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canUseEntityOperation(globalAccess, 'order', 'meta.entity.read'), true);
+  }],
+  ['surplus_permission_rows_do_not_block_app_access', () => {
+    const current = adapter.normalizeAccess(basePayload([
+      permission('data.record.read'),
+      permission('meta.field.read', { fieldAccess: { title: 'readonly' } }),
+      { effect: 'unexpected', fieldAccess: null, permissionKey: 'make.platform.admin', resource: 'make://tenant-1' },
+      { effect: 'unexpected', fieldAccess: null, permissionKey: 'data.record.delete', resource: 'make://tenant-2/meta/app/OtherApp' },
+      { effect: 'unexpected', fieldAccess: null, permissionKey: 'iam.permission.read', resource: ENTITY_RESOURCE },
+      { effect: 'unexpected', fieldAccess: null, permissionKey: 'unrelated.permission.read', resource: ENTITY_RESOURCE },
+    ]));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+  }],
+  ['unknown_current_app_permission_key_is_ignored_before_validation', () => {
+    const current = adapter.normalizeAccess(basePayload([
+      permission('data.record.read'),
+      permission('meta.field.read', { fieldAccess: { title: 'readonly' } }),
+      { effect: 'unexpected', fieldAccess: null, permissionKey: 'data.record.export', resource: ENTITY_RESOURCE },
+    ]));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+  }],
+  ['unclassifiable_resource_fails_closed_before_key_is_ignored', () => {
+    const current = adapter.normalizeAccess(basePayload([
+      permission('data.record.read'),
+      { effect: 'unexpected', fieldAccess: null, permissionKey: 'iam.permission.read', resource: 'make://tenant-1/meta/app/TestApp/not-a-supported-resource' },
+    ]));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+  }],
+  ['read_dimension_access_states', () => {
+    const current = access(permission('meta.field.read', {
+      fieldAccess: { hidden: 'hidden', creatable: 'creatable', editable: 'editable', masked: 'partialMask', full: 'fullMask', readonly: 'readonly' },
+    }));
+    assert.equal(adapter.canReadEntityField(current, 'order', 'hidden'), false);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'creatable'), false);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'editable'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'masked'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'full'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'readonly'), true);
+  }],
+  ['empty_and_sparse_maps_have_distinct_bounds', () => {
+    for (const fieldAccess of [{}, { amount: 'readonly' }]) {
+      const current = access(permission('meta.field.read', { fieldAccess }));
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.field.read'), true);
+      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), Object.keys(fieldAccess).length === 0);
+    }
+  }],
+  ['missing_field_access_is_not_normalized_to_an_empty_map', () => {
+    const valid = permission('meta.field.read', { fieldAccess: { title: 'readonly' } });
+    for (const extra of [{}, { fieldAccess: undefined }]) {
+      const incomplete = { permissionKey: 'meta.field.read', resource: ENTITY_RESOURCE, effect: 'allow', ...extra };
+      const current = access(valid, incomplete);
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.field.read'), false);
+      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+    }
+    const otherApp = { permissionKey: 'meta.field.read', resource: 'make://tenant-1/meta/app/OtherApp/entity/order', effect: 'allow' };
+    assert.equal(adapter.canReadEntityField(access(valid, otherApp), 'order', 'title'), true);
+  }],
+  ['invalid_field_access_fails_closed', () => {
+    const current = adapter.normalizeAccess(basePayload([
+      permission('data.record.read'),
+      { effect: 'allow', fieldAccess: ['readonly'], permissionKey: 'meta.field.read', resource: ENTITY_RESOURCE },
+    ]));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+  }],
+  ['explicit_null_field_access_fails_closed', () => {
+    const current = adapter.normalizeAccess(basePayload([
+      permission('data.record.read'),
+      { effect: 'allow', fieldAccess: null, permissionKey: 'meta.field.read', resource: ENTITY_RESOURCE },
+    ]));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+  }],
+  ['invalid_field_access_state_fails_closed', () => {
+    for (const fieldAccess of [{ title: 'unexpected' }, { title: [] }, { title: [7] }, { title: [['*']] }, { title: null }, { title: ['unexpected'] }, { title: ['readonly', 7] }]) {
+      const current = adapter.normalizeAccess(basePayload([
+        permission('data.record.read'),
+        { effect: 'allow', fieldAccess, permissionKey: 'meta.field.read', resource: ENTITY_RESOURCE },
+      ]));
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+    }
+  }],
+  ['principal_multi_value_access_is_operation_specific', () => {
+    for (const values of [['readonly', 'editable'], ['hidden', 'readonly'], ['*', 'hidden']]) {
+      for (const states of [values, [...values].reverse()]) {
+        const current = access(permission('meta.field.read', { fieldAccess: { title: states } }));
+        assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+        assert.deepEqual(current.permissions[0].fieldAccess.title, states);
+      }
+    }
+  }],
+  ['principal_singleton_arrays_preserve_field_permissions', () => {
+    for (const state of ['*', 'creatable', 'editable', 'readonly', 'partialMask', 'fullMask', 'hidden']) {
+      const current = access(permission('meta.field.read', { fieldAccess: { '*': [state] } }));
+      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), !['hidden', 'creatable'].includes(state), state);
+    }
+  }],
+  ['principal_array_wildcard_keeps_named_restrictions_and_operation_bounds', () => {
+    const current = access(permission('meta.field.read', { fieldAccess: { '*': ['*'], title: ['readonly'], secret: ['hidden'] } }));
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'amount'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'secret'), false);
+  }],
+  ['principal_scalar_field_states_are_preserved', () => {
+    const current = access(permission('meta.field.read', { fieldAccess: { title: 'readonly' } }));
+    assert.deepEqual(current.permissions[0].fieldAccess.title, ['readonly']);
+  }],
+  ['blank_field_key_poison_entire_access', () => {
+    const current = adapter.normalizeAccess(basePayload([
+      permission('data.record.read'),
+      permission('meta.field.read', { fieldAccess: { '   ': 'readonly' } }),
+    ]));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+  }],
+  ['invalid_effect_fails_closed', () => {
+    const current = adapter.normalizeAccess(basePayload([{ effect: 'unexpected', fieldAccess: {}, permissionKey: 'data.record.read', resource: ENTITY_RESOURCE }]));
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+  }],
+  ['malformed_row_poison_entire_access', () => {
+    for (const malformedRow of [null, 7, 'invalid', { effect: 'unexpected', fieldAccess: {}, permissionKey: 'data.record.read', resource: ENTITY_RESOURCE }, { effect: 'allow', fieldAccess: {}, permissionKey: 'data.record', resource: ENTITY_RESOURCE }, { effect: 'allow', fieldAccess: {}, permissionKey: 'data.record.read', resource: 'invalid' }]) {
+      const current = adapter.normalizeAccess(basePayload([permission('data.record.read'), malformedRow]));
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+    }
+    for (const payload of [null, 7, 'invalid', [], { permissions: {}, scope: APP_RESOURCE }]) {
+      let current;
+      assert.doesNotThrow(() => { current = adapter.normalizeAccess(payload); });
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+    }
+  }],
+  ['invalid_permission_key_does_not_match', () => {
+    for (const permissionKey of ['*', 'data.record', 'data.record.read.extra']) {
+      assert.equal(adapter.canUseEntityOperation(access(permission(permissionKey)), 'order', 'data.record.read'), false);
+    }
+  }],
+  ['invalid_resource_namespace_does_not_match', () => {
+    for (const resource of ['make://tenant-1/other/app/TestApp/entity/order', 'make://tenant-1/meta', 'make://*/meta/app/TestApp/entity/order', 'make://tenant-1/meta/app/*/entity/order', 'make://tenant-2/meta/app/TestApp/entity/order']) {
+      const current = access(permission('data.record.read', { resource }), permission('meta.field.read', { fieldAccess: { title: 'readonly' }, resource }));
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+    }
+  }],
+  ['missing_app_scope_fails_closed', () => {
+    for (const scope of [undefined, '', `${APP_RESOURCE}/entity/order`, 'make://*/meta/app/TestApp']) {
+      const current = adapter.normalizeAccess({
+        permissions: [permission('data.record.read', { resource: '*' })],
+        principal: 'user-1',
+        ...(scope === undefined ? {} : { scope }),
+      });
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+    }
+  }],
+  ['app_resource_cannot_override_scope', () => {
+    const current = adapter.normalizeAccess({
+      appResource: 'make://tenant-2/meta/app/OtherApp',
+      permissions: [permission('data.record.read', { resource: 'make://tenant-2/meta/app/OtherApp/entity/order' })],
+      principal: 'user-1',
+      scope: APP_RESOURCE,
+    });
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+  }],
+  ['invalid_explicit_app_resource_fails_closed', () => {
+    for (const appResource of [null, '', 7]) {
+      const current = adapter.normalizeAccess({
+        appResource,
+        permissions: [permission('data.record.read', { resource: '*' })],
+        principal: 'user-1',
+        scope: APP_RESOURCE,
+      });
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
+    }
+  }],
+  ['compatible_permission_results_do_not_cancel_each_other', () => {
+    for (const results of [
+      [permission('meta.field.read', { fieldAccess: { title: 'readonly' } }), permission('meta.*.*', { fieldAccess: { title: 'readonly' } })],
+      [permission('meta.field.read', { resource: APP_RESOURCE }), permission('meta.field.read', { fieldAccess: { title: 'readonly' } })],
+      [permission('meta.*.*', { fieldAccess: { amount: 'readonly' } }), permission('meta.field.read', { fieldAccess: { title: 'readonly' } })],
+    ]) {
+      for (const permissions of [results, [...results].reverse()]) {
+        const current = access(...permissions);
+        assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+      }
+    }
+  }],
+  ['returned_access_values_are_consumed_without_priority_ranking', () => {
+    const visibleAndHidden = [permission('meta.field.read', { fieldAccess: { title: 'readonly' } }), permission('meta.*.*', { fieldAccess: { title: 'hidden' } })];
+    for (const permissions of [visibleAndHidden, [...visibleAndHidden].reverse()]) {
+      assert.equal(adapter.canReadEntityField(access(...permissions), 'order', 'title'), true);
+    }
+  }],
+];
+
+const activeCases = readOnlyMode ? readOnlyCases : cases;
+for (const [name, run] of activeCases) {
   try {
     run();
   } catch (error) {
@@ -647,4 +939,4 @@ for (const [name, run] of cases) {
   }
 }
 
-console.log(`permission conformance: PASS (${cases.length} cases)`);
+console.log(`permission conformance: PASS (${activeCases.length} cases${readOnlyMode ? '; read-only' : ''})`);

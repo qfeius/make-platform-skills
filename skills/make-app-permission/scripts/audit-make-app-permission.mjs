@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// make-app-permission contract version: 0.4.4
+// make-app-permission contract version: 0.4.11
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,6 +10,7 @@ import { auditCreatePayloads, defaultCreateCalls } from './create-payload-signal
 import { auditScopedRouteFeedback } from './scoped-route-feedback-audit.mjs';
 import { auditAdministratorFeedback } from './administrator-feedback-audit.mjs';
 import { runAdministratorFeedbackConformance } from './administrator-feedback-conformance-suite.mjs';
+import { auditReadOnlyWriteSurface } from './readonly-write-surface-audit.mjs';
 
 const USAGE = `Usage:
   node "<skill-dir>/scripts/audit-make-app-permission.mjs" "<project-root>" [--config <json-file>] [--feedback-adapter <host-module>]
@@ -53,9 +54,13 @@ const signals = runtimeSignals(uiSources);
 const failures = [];
 const warnings = [];
 const reviews = [];
+const recordWriteMode = config.recordWriteMode ?? 'read-write';
+let verifiedReadOnly = false;
+let readOnlySummary;
 let createSummary;
 
 checkSourceRoots();
+checkReadOnlyWriteSurface();
 checkServiceContract();
 checkUiContract();
 await checkAdministratorFeedback();
@@ -65,6 +70,33 @@ warnings.push(...auditScopedRouteFeedback(uiRuntimeFiles.map(file => ({
 
 printResult();
 process.exit(failures.length > 0 ? 1 : reviews.length > 0 ? 2 : 0);
+
+function checkReadOnlyWriteSurface() {
+  if (recordWriteMode !== 'read-only') return;
+  const hasUiRuntime = uiFiles.filter(isRuntimeSourceFile).length > 0;
+  const hasServiceRuntime = serviceFiles.length > 0;
+  if (!hasUiRuntime || !hasServiceRuntime) return;
+  const uiEntries = uiRuntimeFiles.map((file, index) => ({
+    file: path.relative(root, file),
+    source: uiSources[index],
+  }));
+  const serviceEntries = serviceFiles.map((file) => ({
+    file: path.relative(root, file),
+    source: readFile(file),
+  }));
+  const surface = auditReadOnlyWriteSurface(uiEntries, serviceEntries);
+  if (surface.verifiedReadOnly) {
+    verifiedReadOnly = true;
+    readOnlySummary = 'record write mode: read-only (verified zero business record write surfaces: ui=0, service=0)';
+    return;
+  }
+  readOnlySummary = `record write mode: read-only REJECTED (detected business record write surfaces: ui=${surface.uiFindings.length}, service=${surface.serviceFindings.length})`;
+  for (const finding of surface.findings) {
+    failures.push(
+      `read_only_host_has_write_surface: ${finding.file}:${finding.line}: ${finding.detail}; strict read-only mode requires zero business-record write paths in UI and Service`,
+    );
+  }
+}
 
 async function checkAdministratorFeedback() {
   const result = auditAdministratorFeedback(uiRuntimeFiles.map(file => ({ file: path.relative(root, file), source: readFile(file) })));
@@ -145,7 +177,7 @@ function checkServiceContract() {
   if (!/(x-forwarded-host|X-Forwarded-Host)/i.test(serviceText)) {
     warnings.push('forwarded_host_not_obvious: could not find forwarded host handling for gateway calls');
   }
-  if (!/createFields/.test(serviceText)) {
+  if (!verifiedReadOnly && !/createFields/.test(serviceText)) {
     failures.push('create_fields_contract_missing: Service schema normalization must preserve createFields independently from visible fields');
   }
   if (/createFields\s*:\s*[^,;\n]*(?:\?\?|\|\|)\s*(?:[^,;\n]*\.)?fields\b/.test(serviceText)) {
@@ -198,7 +230,7 @@ function checkUiContract() {
   }
   checkProviderOrder();
 
-  for (const key of ['read', 'create', 'update', 'delete']) {
+  for (const key of verifiedReadOnly ? ['read'] : ['read', 'create', 'update', 'delete']) {
     if (!new RegExp(`data\\.record\\.${key}`).test(uiRuntimeText)) {
       failures.push(`operation_key_missing_${key}: UI permission model must include data.record.${key}`);
     }
@@ -216,13 +248,13 @@ function checkUiContract() {
   if (!/(canReadEntityField|visibleFieldsForEntity|visibleFieldKeys|META_FIELD_READ|meta\.field\.read)/.test(uiRuntimeText)) {
     failures.push('field_visibility_helper_missing: UI must evaluate field visibility from meta.field.read');
   }
-  if (!/(canUpdateEntityField|editableFieldKeysForEntity|editableFieldNames|DATA_RECORD_UPDATE|data\.record\.update)/.test(uiRuntimeText)) {
+  if (!verifiedReadOnly && !/(canUpdateEntityField|editableFieldKeysForEntity|editableFieldNames|DATA_RECORD_UPDATE|data\.record\.update)/.test(uiRuntimeText)) {
     failures.push('field_edit_helper_missing: UI must evaluate field editability from the record operation and fieldAccess');
   }
   if (uiSources.flatMap(source => extractNamedFunctionSources(source, 'canUpdateEntityField')).some(hasMetadataUpdateCall)) {
     failures.push('business_field_edit_uses_metadata_update: business field edit must use the record update operation and its fieldAccess, without metadata fallback grants');
   }
-  if (!/(canCreateEntityField|creatableFieldKeysForEntity)/.test(uiRuntimeText)) {
+  if (!verifiedReadOnly && !/(canCreateEntityField|creatableFieldKeysForEntity)/.test(uiRuntimeText)) {
     failures.push('create_field_permission_helper_missing: UI must evaluate create fields from data.record.create and createFields');
   }
   if (
@@ -237,13 +269,14 @@ function checkUiContract() {
       `field_access_state_stringified: validate fieldAccess members explicitly; preserve supported array semantics instead of coercing arrays to text (${stringificationFiles.join(', ')})`,
     );
   }
-  if (!namedFunctionUsesPermissionKey(uiSources, 'canCreateEntityField', /(?:DATA_RECORD_CREATE|data\.record\.create)/)) {
+  const hasCreateFieldHelperDefinition = uiSources.some(source => extractNamedFunctionSources(source, 'canCreateEntityField').length > 0);
+  if ((!verifiedReadOnly || hasCreateFieldHelperDefinition) && !namedFunctionUsesPermissionKey(uiSources, 'canCreateEntityField', /(?:DATA_RECORD_CREATE|data\.record\.create)/)) {
     failures.push('create_field_permission_key_missing: create-field permission must use data.record.create');
   }
   if (namedFunctionUsesPermissionKey(uiSources, 'canCreateEntityField', /(?:META_FIELD_(?:CREATE|UPDATE)|meta\.field\.(?:create|update))/)) {
     failures.push('create_field_permission_uses_wrong_field_dimension: metadata field operations do not grant record creation');
   }
-  if (!/createFields/.test(uiRuntimeText)) {
+  if (!verifiedReadOnly && !/createFields/.test(uiRuntimeText)) {
     failures.push('create_fields_contract_missing: UI schema and create form must preserve and consume createFields');
   }
   if (/createFields\s*(?:\?\?\s*|\|\|\s*)(?:[^;\n]*\.)?fields\b/.test(uiRuntimeText)) {
@@ -295,34 +328,36 @@ function checkUiContract() {
   if (!hasRecordRowsClearSignal(uiRuntimeText) && !signals.rows) {
     failures.push('record_rows_not_cleared_on_read_revoke: denied data.record.read must render an empty row set and clear cached record values');
   }
-  if (!/DATA_RECORD_CREATE|data\.record\.create/.test(uiRuntimeText) || !/(onCreate|openCreate|canCreate)/.test(uiRuntimeText)) {
-    failures.push('create_gate_missing: create entry/handler must be gated by create permission');
-  }
-  if (!/DATA_RECORD_UPDATE|data\.record\.update/.test(uiRuntimeText) || !/(onEdit|openEdit|canUpdate|onCellEditCommit)/.test(uiRuntimeText)) {
-    failures.push('update_gate_missing: edit/cell edit must be gated by update permission');
-  }
-  if (!/DATA_RECORD_DELETE|data\.record\.delete/.test(uiRuntimeText) || !/(onDelete|deleteRecord|canDelete)/.test(uiRuntimeText)) {
-    failures.push('delete_gate_missing: delete entry/handler must be gated by delete permission');
-  }
-  if (!/(filter.*Editable|editableFieldNames|editableFieldKeys|hiddenFields|formModel\.fields)/is.test(uiRuntimeText)) {
-    failures.push('payload_field_filter_not_obvious: form/custom-page submit payload must filter unauthorized fields');
-  }
-  const createCalls = [...defaultCreateCalls.filter(call=>!config.createCalls?.some(configured=>configured.name === call.name)),...(config.createCalls ?? [])];
-  const payloads = auditCreatePayloads(uiSources,createCalls);
-  createSummary = `create calls: checked=${payloads.checked}; filtered=${payloads.checked - payloads.failures.length - payloads.reviews.length}; unproven=${payloads.failures.length}; review=${payloads.reviews.length}`;
-  for (const call of config.createCalls ?? []) {
-    if (!payloads.recognizedNames.includes(call.name)) failures.push(`configured_create_call_not_found: ${call.name} must identify an actual production call`);
-  }
-  if (!payloads.checked) {
-    failures.push('create_call_not_recognized: no production create call was recognized; check source roots and configure createCalls for the actual create boundary before reviewing payload filtering');
-  } else if (payloads.failures.length) {
-    failures.push('create_payload_filter_not_obvious: the recognized create calls include payloads whose allowlisted source could not be proved locally');
-    for (const call of payloads.failures) {
-      const line = uiSources[call.fileIndex].slice(0,call.index).split('\n').length;
-      failures.push(`create_payload_unverified_call: ${path.relative(root,uiRuntimeFiles[call.fileIndex])}:${line}: ${call.name}: payload argument[${call.argument}] (${call.origin})${call.property ? ` property ${call.property}` : ''} source unproven; raw inputs, imported builders and cross-callback sources require production-call evidence; this is not proof of an authorization defect`);
+  if (!verifiedReadOnly) {
+    if (!/DATA_RECORD_CREATE|data\.record\.create/.test(uiRuntimeText) || !/(onCreate|openCreate|canCreate)/.test(uiRuntimeText)) {
+      failures.push('create_gate_missing: create entry/handler must be gated by create permission');
     }
+    if (!/DATA_RECORD_UPDATE|data\.record\.update/.test(uiRuntimeText) || !/(onEdit|openEdit|canUpdate|onCellEditCommit)/.test(uiRuntimeText)) {
+      failures.push('update_gate_missing: edit/cell edit must be gated by update permission');
+    }
+    if (!/DATA_RECORD_DELETE|data\.record\.delete/.test(uiRuntimeText) || !/(onDelete|deleteRecord|canDelete)/.test(uiRuntimeText)) {
+      failures.push('delete_gate_missing: delete entry/handler must be gated by delete permission');
+    }
+    if (!/(filter.*Editable|editableFieldNames|editableFieldKeys|hiddenFields|formModel\.fields)/is.test(uiRuntimeText)) {
+      failures.push('payload_field_filter_not_obvious: form/custom-page submit payload must filter unauthorized fields');
+    }
+    const createCalls = [...defaultCreateCalls.filter(call=>!config.createCalls?.some(configured=>configured.name === call.name)),...(config.createCalls ?? [])];
+    const payloads = auditCreatePayloads(uiSources,createCalls);
+    createSummary = `create calls: checked=${payloads.checked}; filtered=${payloads.checked - payloads.failures.length - payloads.reviews.length}; unproven=${payloads.failures.length}; review=${payloads.reviews.length}`;
+    for (const call of config.createCalls ?? []) {
+      if (!payloads.recognizedNames.includes(call.name)) failures.push(`configured_create_call_not_found: ${call.name} must identify an actual production call`);
+    }
+    if (!payloads.checked) {
+      failures.push('create_call_not_recognized: no production create call was recognized; check source roots and configure createCalls for the actual create boundary before reviewing payload filtering');
+    } else if (payloads.failures.length) {
+      failures.push('create_payload_filter_not_obvious: the recognized create calls include payloads whose allowlisted source could not be proved locally');
+      for (const call of payloads.failures) {
+        const line = uiSources[call.fileIndex].slice(0,call.index).split('\n').length;
+        failures.push(`create_payload_unverified_call: ${path.relative(root,uiRuntimeFiles[call.fileIndex])}:${line}: ${call.name}: payload argument[${call.argument}] (${call.origin})${call.property ? ` property ${call.property}` : ''} source unproven; raw inputs, imported builders and cross-callback sources require production-call evidence; this is not proof of an authorization defect`);
+      }
+    }
+    for (const call of payloads.reviews) reviews.push(`create_payload_branch_requires_review: ${path.relative(root,uiRuntimeFiles[call.fileIndex])}: ${call.name} consumes a filtered payload plus an unproven branch or transform; verify its production inputs and outgoing fields with host tests`);
   }
-  for (const call of payloads.reviews) reviews.push(`create_payload_branch_requires_review: ${path.relative(root,uiRuntimeFiles[call.fileIndex])}: ${call.name} consumes a filtered payload plus an unproven branch or transform; verify its production inputs and outgoing fields with host tests`);
   if (!/refreshPermissions[\s\S]{0,500}(refresh|loadPage|fetch|close)/.test(uiRuntimeText) && !signals.refresh) {
     warnings.push('refresh_order_not_obvious: could not prove refreshPermissions runs before data refresh or workspace close');
   }
@@ -1028,6 +1063,7 @@ function readFile(file) {
 function printResult() {
   console.log(`make-app-permission audit: ${root}`);
   console.log(`sources: ${uiRuntimeFiles.length} UI/shared, ${serviceFiles.length} Service${configFile ? '; explicit config' : ''}`);
+  if (readOnlySummary) console.log(readOnlySummary);
   if (createSummary) console.log(createSummary);
   if (failures.length > 0) {
     console.log('status: FAIL');
@@ -1054,7 +1090,13 @@ function readConfig(file) {
   try { value = JSON.parse(fs.readFileSync(path.resolve(root, file), 'utf8')); }
   catch (error) { failUsage(`Cannot read audit config: ${error.message}`); }
   if (!value || typeof value !== 'object' || Array.isArray(value)) failUsage('Audit config must be an object');
-  for (const key of Object.keys(value)) if (!['uiRoots', 'serviceRoots', 'sharedRoots', 'symbols', 'createCalls'].includes(key)) failUsage(`Unknown audit config key: ${key}`);
+  for (const key of Object.keys(value)) if (!['uiRoots', 'serviceRoots', 'sharedRoots', 'symbols', 'createCalls', 'recordWriteMode'].includes(key)) failUsage(`Unknown audit config key: ${key}`);
+  if ('recordWriteMode' in value && value.recordWriteMode !== 'read-write' && value.recordWriteMode !== 'read-only') {
+    failUsage('Invalid recordWriteMode: expected "read-write" or "read-only"');
+  }
+  if (value.recordWriteMode === 'read-only' && value.createCalls !== undefined) {
+    failUsage('Invalid audit config: recordWriteMode "read-only" cannot be combined with createCalls');
+  }
   for (const key of ['uiRoots', 'serviceRoots', 'sharedRoots']) {
     if (key in value && (!Array.isArray(value[key]) || !value[key].length || value[key].some(v => typeof v !== 'string' || !v.trim()))) failUsage(`${key} must be a nonempty directory array`);
   }

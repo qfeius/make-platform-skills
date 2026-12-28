@@ -4,6 +4,7 @@
 
 ## 2026-12-28
 
+- `make-app-permission` 0.4.11 增加严格只读 Make App 审计支持：在 `--config` 中显式声明 `"recordWriteMode": "read-only"` 时，通过新增的 `readonly-write-surface-audit.mjs` 反向静态证明生产 UI 与 Service 均不存在业务记录写入面（命中任一写路由、上游写 Target、写方法调用、JSX 写回调或 `@qfei-design/make-app-actions` 运行时导入即 fail-closed 报 `read_only_host_has_write_surface` 且保留全部 CRUD 检查），同时保留全部 IAM、`meta.entity.read`、`meta.field.read`、`data.record.read`、刷新与反馈门禁；同步支持导航检查识别已证明的 Context Hook `canUse` 委托，并为只读宿主提供 `permission-conformance-suite.mjs --read-only` 模式。
 - `make-ai-assistant` 0.5.0 与 `make-app-service` 0.2.37 完成与 Agent 协议细节解耦：移除随 Skill 分发的原始 OpenAPI 快照（`scripts/fixtures/agent-v1/`）及重复维护的 `references/service-operations.json`，Service 代理统一收归官方 `@qfei-design/make-ai-assistant/server`（`createMakeAgentProxyMiddleware`），同时修复审计脚本对 `esbuild --bundle`（`devDependencies`）构建模式的误报。
 
 ## 2026-12-22

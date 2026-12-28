@@ -212,6 +212,40 @@ try {
   assert.notEqual(incompleteResult.status, 0);
   assert.match(incompleteResult.output, /adapter_function_missing/);
 
+  // Strict read-only adapter exports only normalizeAccess, canUseEntityOperation, and canReadEntityField.
+  const readOnlyCorrectAdapter = writeAdapter('readonly-correct.mjs', `
+    import { normalizeAccess, canUseEntityOperation, canReadEntityField } from './correct.mjs';
+    export { normalizeAccess, canUseEntityOperation, canReadEntityField };
+  `);
+  const readOnlyDefaultResult = runSuite(readOnlyCorrectAdapter);
+  assert.notEqual(readOnlyDefaultResult.status, 0, 'default mode still requires full CRUD adapter');
+  assert.match(readOnlyDefaultResult.output, /adapter_function_missing/);
+
+  const readOnlyPass = runSuite(readOnlyCorrectAdapter, ['--read-only']);
+  assert.equal(readOnlyPass.status, 0, readOnlyPass.output);
+  assert.match(readOnlyPass.output, /permission conformance: PASS \(\d+ cases; read-only\)/);
+
+  const readOnlyMissingReadField = writeAdapter('readonly-incomplete.mjs', `
+    import { normalizeAccess, canUseEntityOperation } from './correct.mjs';
+    export { normalizeAccess, canUseEntityOperation };
+  `);
+  const readOnlyIncompleteResult = runSuite(readOnlyMissingReadField, ['--read-only']);
+  assert.notEqual(readOnlyIncompleteResult.status, 0);
+  assert.match(readOnlyIncompleteResult.output, /adapter_function_missing: canReadEntityField/);
+
+  const readOnlyBrokenAdapter = writeAdapter('readonly-broken.mjs', `
+    import { normalizeAccess, canUseEntityOperation } from './correct.mjs';
+    export { normalizeAccess, canUseEntityOperation };
+    export const canReadEntityField = () => true;
+  `);
+  const readOnlyBrokenResult = runSuite(readOnlyBrokenAdapter, ['--read-only']);
+  assert.notEqual(readOnlyBrokenResult.status, 0);
+  assert.match(readOnlyBrokenResult.output, /invalid_requested_identifiers_fail_closed|read_dimension_access_states/);
+
+  const unknownFlagResult = runSuite(readOnlyCorrectAdapter, ['--skip-writes']);
+  assert.equal(unknownFlagResult.status, 2);
+  assert.match(unknownFlagResult.output, /Unknown option/);
+
   console.log('permission-conformance-suite tests: PASS');
 } finally {
   fs.rmSync(tempRoot, { force: true, recursive: true });
@@ -223,8 +257,8 @@ function writeAdapter(name, source) {
   return file;
 }
 
-function runSuite(adapterPath) {
-  const result = spawnSync(process.execPath, [suiteScript, adapterPath], {
+function runSuite(adapterPath, extraArgs = []) {
+  const result = spawnSync(process.execPath, [suiteScript, adapterPath, ...extraArgs], {
     encoding: 'utf8',
   });
   return {

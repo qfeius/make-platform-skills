@@ -1599,6 +1599,170 @@ try {
   });
   assert.match(runAudit(batchEditDependsOnEditableFieldsRoot), /status: PASS/);
 
+  // Strict verified read-only Make App support: zero business-record write surfaces in UI + Service.
+  const readOnlyFiles = {
+    app: goodFiles.app,
+    permissionModel: `
+      export const DATA_RECORD_READ = 'data.record.read';
+      export const META_ENTITY_READ = 'meta.entity.read';
+      export const META_FIELD_READ = 'meta.field.read';
+      function evaluateOperation(access, entityKey, permissionKey) {
+        return Boolean(access && entityKey && permissionKey);
+      }
+      function normalizeFieldAccessStates(fieldAccessValue) {
+        const states = Array.isArray(fieldAccessValue) ? fieldAccessValue : [fieldAccessValue];
+        return states.filter((state) => typeof state === 'string').map((state) => state.trim());
+      }
+      function evaluateField(access, entityKey, fieldKey, permissionKey) {
+        const fieldAccess = access?.permissions?.[0]?.fieldAccess ?? {};
+        const states = normalizeFieldAccessStates(fieldAccess[fieldKey]);
+        return Boolean(entityKey && permissionKey && states.length > 0);
+      }
+      export function canUseEntityOperation(access, entityKey, permissionKey) { return evaluateOperation(access, entityKey, permissionKey); }
+      export function canReadEntityField(access, entityKey, fieldKey) { return evaluateField(access, entityKey, fieldKey, META_FIELD_READ); }
+      export function visibleFieldsForEntity(access, entityKey, fields) { return fields.filter((field) => canReadEntityField(access, entityKey, field.key)); }
+    `,
+    router: goodFiles.router,
+    page: `
+      const { refreshPermissions } = useMdmPermissions();
+      const { refreshSchema } = useMakeSchemaEntities();
+      const canViewEntity = canUseEntityOperation(access, object.entityKey, META_ENTITY_READ);
+      const canReadRecord = canUseEntityOperation(access, object.entityKey, DATA_RECORD_READ);
+      const visibleFields = visibleFieldsForEntity(access, object.entityKey, fields);
+      const recordState = useVirtualResourceItems(key, api, { enabled: canReadRecord });
+      const tableRows = canReadRecord ? recordState.items : [];
+      async function refreshObjectWorkspace() {
+        const nextAccess = await refreshPermissions();
+        await refreshSchema();
+        if (canUseEntityOperation(nextAccess, object.entityKey, DATA_RECORD_READ)) await recordState.refresh();
+      }
+      <ObjectNavigation object={object} visible={canViewEntity} />
+      <MasterDataCanvasTable columns={visibleFields} rows={tableRows} onDataLoad={canReadRecord ? recordState.loadPage : undefined} />
+    `,
+    api: `
+      export function createPrincipalPermissionApi(auth) {
+        return {
+          fetchPrincipalPermissions: () => auth.api.get('/app/principal/permission'),
+          listRecords: (entityKey) => auth.api.get(\`/app/entities/\${entityKey}/records\`),
+          askAssistant: (body) => auth.api.post('/app/agent/v1/session/message', body),
+        };
+      }
+    `,
+    service: `
+      const PRINCIPAL_PERMISSION_PATH = '/iam/v1/principal/permission';
+      const makeIamGatewayScope = '/api/make';
+      const PRINCIPAL_PERMISSION_TARGET = 'MakeService.GetResource';
+      export function registerRoutes(app) {
+        app.get('/api/make/app/principal/permission', (req, res) => makeIamClient.getPrincipalPermissions({ headers: req.headers }));
+        app.get('/api/make/app/entities/:entityKey/records', listRecords);
+        app.use('/api/make/app/agent/v1', assistantRouter);
+      }
+      export async function getPrincipalPermissions(context) {
+        const appKey = process.env.MAKE_APP_KEY;
+        const tenantId = context.headers['x-tenant-id'];
+        const scope = \`make://\${tenantId}/meta/app/\${appKey}\`;
+        const body = { scope };
+        const headers = {
+          Cookie: context.headers.cookie,
+          'X-Forwarded-Host': context.headers.host,
+          'X-Make-Target': PRINCIPAL_PERMISSION_TARGET,
+        };
+        return fetch('http://make-gateway.make-dev' + makeIamGatewayScope + PRINCIPAL_PERMISSION_PATH, { method: 'POST', headers, body: JSON.stringify(body) });
+      }
+      export async function listRecords(context, entityKey) {
+        return gateway.requestJson(context, '/data/v1/record', { method: 'POST', target: 'MakeService.ListResources', body: { entityKey } });
+      }
+    `,
+  };
+  const readOnlyRoot = createFixture('strict-read-only-app', readOnlyFiles);
+  write(path.join(readOnlyRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  // Default mode without explicit read-only config must still fail on missing write contracts.
+  const readOnlyWithoutConfig = runAudit(readOnlyRoot, { expectFailure: true });
+  assert.match(readOnlyWithoutConfig, /create_call_not_recognized/);
+  // Explicit read-only config passes when zero write surfaces are statically proved.
+  const readOnlyPass = runAudit(readOnlyRoot, { args: ['--config', 'readonly-audit.json'] });
+  assert.match(readOnlyPass, /record write mode: read-only \(verified zero business record write surfaces: ui=0, service=0\)/);
+  assert.match(readOnlyPass, /status: PASS/);
+
+  // Invalid recordWriteMode and combining read-only with createCalls must exit 2.
+  for (const [name, cfg, pattern] of [
+    ['invalid-write-mode', { recordWriteMode: 'skip-writes' }, /Invalid recordWriteMode/],
+    ['readonly-plus-create-calls', { recordWriteMode: 'read-only', createCalls: [{ name: 'createRecord', argument: 0 }] }, /cannot be combined with createCalls/],
+  ]) {
+    write(path.join(readOnlyRoot, `${name}.json`), JSON.stringify(cfg));
+    const result = spawnSync(process.execPath, [auditScript, readOnlyRoot, '--config', `${name}.json`], { encoding: 'utf8' });
+    assert.equal(result.status, 2, `${name} must exit 2`);
+    assert.match(result.stderr, pattern);
+  }
+
+  // Attempting to claim read-only on an app with a UI or Service write surface must fail closed.
+  const readOnlyWithServiceWrite = createFixture('readonly-service-write-surface', {
+    ...readOnlyFiles,
+    service: `${readOnlyFiles.service}
+      export function registerWriteRoutes(app) {
+        app.post('/api/make/app/entities/:entityKey/records', createRecordHandler);
+      }
+    `,
+  });
+  write(path.join(readOnlyWithServiceWrite, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  const serviceWriteOut = runAudit(readOnlyWithServiceWrite, { args: ['--config', 'readonly-audit.json'], expectFailure: true });
+  assert.match(serviceWriteOut, /read_only_host_has_write_surface/);
+  assert.match(serviceWriteOut, /create_call_not_recognized/, 'unverified read-only mode must not waive write checks');
+
+  const readOnlyWithUiWrite = createFixture('readonly-ui-write-surface', {
+    ...readOnlyFiles,
+    page: `${readOnlyFiles.page}\nasync function hiddenCreate(v) { return auth.api.post('/app/entities/order/records', v); }`,
+  });
+  write(path.join(readOnlyWithUiWrite, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  const uiWriteOut = runAudit(readOnlyWithUiWrite, { args: ['--config', 'readonly-audit.json'], expectFailure: true });
+  assert.match(uiWriteOut, /read_only_host_has_write_surface/);
+
+  // Read-only mode must still enforce all read-side gates and anti-footgun rules.
+  for (const [name, overrides, expectedFailure] of [
+    ['readonly-missing-nav-gate', { page: readOnlyFiles.page.replace('visible={canViewEntity}', 'visible={canReadRecord}') }, /entity_navigation_not_gated_by_meta_entity_read/],
+    ['readonly-missing-route-gate', { router: readOnlyFiles.router.replace('if (!canViewEntity) return <Result status="403" title="forbidden" />;', '') }, /entity_route_not_gated_by_meta_entity_read/],
+    ['readonly-missing-row-clear', { page: readOnlyFiles.page.replace('const tableRows = canReadRecord ? recordState.items : [];', 'const tableRows = recordState.items;') }, /record_rows_not_cleared_on_read_revoke/],
+    ['readonly-missing-schema-refresh', { page: readOnlyFiles.page.replace('await refreshSchema();', '') }, /permission_refresh_does_not_refresh_schema/],
+    ['readonly-broken-legacy-update-helper', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canUpdateEntityField(access, entityKey, fieldKey) { return evaluateField(access, entityKey, fieldKey, 'meta.field.update'); }` }, /business_field_edit_uses_metadata_update/],
+    ['readonly-broken-legacy-create-helper', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(access, entityKey, fieldKey) { return evaluateField(access, entityKey, fieldKey, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
+    ['readonly-create-fields-fallback', { service: `${readOnlyFiles.service}\nconst schema = { createFields: entity.createFields ?? fields };` }, /create_fields_fallback_to_visible_fields/],
+    ['readonly-stringified-field-access', { permissionModel: readOnlyFiles.permissionModel.replace('normalizeFieldAccessStates(fieldAccess[fieldKey])', '[String(fieldAccess[fieldKey])]') }, /field_access_state_stringified/],
+  ]) {
+    const fixture = createFixture(name, { ...readOnlyFiles, ...overrides });
+    write(path.join(fixture, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+    assert.match(runAudit(fixture, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), expectedFailure, name);
+  }
+
+  // Proven context-hook canUse delegation in navigation passes when provider delegates to canUseEntityOperation.
+  const contextHookReadOnlyRoot = createFixture('readonly-context-hook-navigation', {
+    ...readOnlyFiles,
+    page: readOnlyFiles.page.replace('<ObjectNavigation object={object} visible={canViewEntity} />', ''),
+  });
+  write(path.join(contextHookReadOnlyRoot, 'apps/ui/src/lib/permissions/PermissionProvider.tsx'), `
+    import { createContext, useContext, useMemo } from 'react';
+    import { canUseEntityOperation } from '../../features/permissions/principalPermissionModel.js';
+    const PermissionContext = createContext(null);
+    export function PermissionProvider({ state, children }) {
+      const value = useMemo(() => ({
+        access: state.access,
+        canUse: (entityKey, permissionKey) => canUseEntityOperation(state.access, entityKey, permissionKey),
+      }), [state]);
+      return <PermissionContext.Provider value={value}>{children}</PermissionContext.Provider>;
+    }
+    export const usePermission = () => useContext(PermissionContext) ?? { canUse: () => false };
+  `);
+  write(path.join(contextHookReadOnlyRoot, 'apps/ui/src/components/AppShell.tsx'), `
+    import { usePermission } from '../lib/permissions/PermissionProvider.js';
+    import { META_ENTITY_READ } from '../features/permissions/principalPermissionModel.js';
+    export const AppShell = ({ entities }) => {
+      const permission = usePermission();
+      const navigationItems = entities.filter((entity) => permission.canUse(entity.key, META_ENTITY_READ));
+      return <EntityNavigation entities={navigationItems} />;
+    };
+  `);
+  write(path.join(contextHookReadOnlyRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  assert.match(runAudit(contextHookReadOnlyRoot, { args: ['--config', 'readonly-audit.json'] }), /status: PASS/);
+
   console.log('audit-make-app-permission tests: PASS');
 } finally {
   fs.rmSync(tempRoot, { force: true, recursive: true });

@@ -2,7 +2,7 @@
 name: make-app-permission
 description: "Use when generating, refactoring, reviewing, or debugging Make App single-app permission enforcement: /principal/permission, App-scoped IAM matching, permission-aware Schema, entity/field/operation guards, or permission refresh. Triggered by 单应用权限, 权限范围, 字段可新建、可见、可编辑, creatable, createFields, data.record.*, fieldAccess, meta.entity.*, meta.field.*, route guards, or URL bypass. Use make-app-actions for selection and batch actions. Does not own platform-admin permissions, auth, generic Service APIs, UI layout, CanvasTable internals, DSL, deployment, or runtime packaging."
 metadata:
-  version: 0.4.10
+  version: 0.4.11
 ---
 
 # make-app-permission
@@ -100,6 +100,7 @@ node "<skill-dir>/scripts/audit-make-app-permission.mjs" "<project-root>" \
 The command above is for local verification through the installed Skill. For the host's default test/CI/publish gate, follow [Host gate integration](references/testing-and-audit.md#host-gate-integration) and invoke the project-local runner with `--feedback-adapter`; existing `--config <json-file>` can be used with it. Copy the complete sibling scripts directory, including `administrator-feedback-audit.mjs` and `administrator-feedback-conformance-suite.mjs`, when making it project-local. No adapter or failing host behavior exits nonzero; optional SDK/backend absence is tested by the contract, not used to skip it. This remains a project gate, not an automatic makecli hook.
 
 Treat failures as blockers and warnings as review items. Exit codes are 0 for PASS, 1 for failure and 2 for REVIEW_REQUIRED or invalid usage; distinguish the latter by the diagnostic. Do not mask nonzero exits or describe REVIEW_REQUIRED as an automated pass. The audit is heuristic and never replaces runtime tests.
+For a strictly read-only Make App with zero business-record write surfaces in both UI and Service, do not add fake create/edit/delete paths or skip the audit; instead declare `"recordWriteMode": "read-only"` in `--config <json-file>`. The audit statically proves zero business-record write paths across UI and Service (failing closed with `read_only_host_has_write_surface` if any write route, upstream write target, mutation call, JSX write prop, or `@qfei-design/make-app-actions` import exists) while keeping all IAM, `meta.entity.read`, `meta.field.read`, `data.record.read`, refresh, and feedback checks mandatory. Verified strict read-only hosts may run `permission-conformance-suite.mjs` with `--read-only` when omitting write helpers, keep `principal-response-conformance-suite.mjs`, and verify absence/rejection of record write routes in Service tests instead of `write-permission-conformance-suite.mjs`; see `references/testing-and-audit.md`.
 It rejects obvious `fieldAccess` state-array coercion through `String(...)`, text helpers, template interpolation, `.toString()`, or `.join()` when the coerced value affects normalization output or permission evaluation, including direct control-flow conditions. Diagnostic-only logging, comments, and string literals inside a named normalization helper must not fail the audit, regardless of whether the parameter uses a generic or `fieldAccess`-specific name. The executable behavior contract remains authoritative.
 
 Also expose a thin host adapter and run the executable behavior contract:
