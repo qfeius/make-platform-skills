@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { calls, closingIndex, codeMask as maskJavaScriptNonCode, identifier, skipTypeArguments, stripComments, unwrap } from './permission-source-expressions.mjs';
+import { calls, closingIndex, codeMask as maskJavaScriptNonCode, declarations, identifier, skipTypeArguments, stripComments, unwrap } from './permission-source-expressions.mjs';
 import { runtimeSignals } from './permission-runtime-signals.mjs';
 import { navigationGate } from './permission-navigation-signals.mjs';
 import { auditCreatePayloads, defaultCreateCalls } from './create-payload-signals.mjs';
@@ -89,26 +89,38 @@ function stripAmbientDeclareStatements(code) {
       if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
     }
   };
-  const declRe = /(?:^|[;\n}])([ \t]*(?:export[ \t]+)?declare[ \t]+(?:abstract[ \t]+)?(?:const|let|var|function|class|enum|namespace|module|global)\b)/g;
+  const declRe = /(?:^|[;\n}])([ \t]*(?:export[ \t]+)?declare[ \t]+(?:abstract[ \t]+)?(const|let|var|function|class|enum|namespace|module|global)\b)/g;
   for (const match of mask.matchAll(declRe)) {
     const start = match.index + match[0].length - match[1].length;
+    const kind = match[2];
+    const isBlockKind = ['class', 'enum', 'namespace', 'module', 'global'].includes(kind);
     let cursor = match.index + match[0].length;
     let depth = 0;
+    let lineStart = start;
     while (cursor < mask.length) {
       const ch = mask[cursor];
       if (ch === '{') {
         const close = closingIndex(code, cursor);
         if (close >= 0) {
           cursor = close + 1;
-          if (depth === 0) break;
+          if (isBlockKind && depth === 0) break;
           continue;
         }
       }
       if ('(['.includes(ch)) depth++;
       else if (')]'.includes(ch)) depth = Math.max(0, depth - 1);
-      else if (depth === 0 && (ch === ';' || ch === '\n')) {
-        if (ch === ';') cursor++;
+      else if (depth === 0 && ch === ';') {
+        cursor++;
         break;
+      } else if (depth === 0 && ch === '\n') {
+        const currentLine = mask.slice(lineStart, cursor).trimEnd();
+        const rest = mask.slice(cursor + 1);
+        const nextNonEmpty = rest.match(/^[ \t]*(?:\r?\n[ \t]*)*([^\r\n]*)/)?.[1]?.trimStart() ?? '';
+        const continuesFromCurrent = /(?:[:=|&,<]|=>)$/.test(currentLine)
+          || /(?:^|[^.\w$])(?:extends|infer|keyof|typeof|readonly)$/.test(currentLine);
+        const continuesOnNext = /^(?:[|&?:[\].]|\bextends\b)/.test(nextNonEmpty);
+        if (!continuesFromCurrent && !continuesOnNext) break;
+        lineStart = cursor + 1;
       }
       cursor++;
     }
@@ -120,10 +132,11 @@ function stripAmbientDeclareStatements(code) {
 function stripNonRuntimeTypeAndEmptyModuleSyntax(source, file) {
   let code = maskTypeDeclarations(stripComments(source ?? ''), file);
   code = stripAmbientDeclareStatements(code);
-  // Strip type-only import/export statements, empty module markers (`export {};`), and module directive prologues
+  // Strip type-only import/export statements (including `export type * from ...`), empty module markers, and directives
   code = code
     .replace(/\bimport\s+type\s+[\s\S]*?from\s*(['"])[^'"]+\1\s*;?/g, ' ')
     .replace(/\bimport\s*\{(?:\s*type\s+[^,}]+,?)+\s*\}\s*from\s*(['"])[^'"]+\1\s*;?/g, ' ')
+    .replace(/\bexport\s+type\s+\*(?:\s+as\s+[A-Za-z_$][\w$]*)?\s+from\s*(['"])[^'"]+\1\s*;?/g, ' ')
     .replace(/\bexport\s+type\s*\{[^}]*\}(?:\s*from\s*(['"])[^'"]+\1)?\s*;?/g, ' ')
     .replace(/\bexport\s*\{(?:\s*type\s+[^,}]+,?)+\s*\}(?:\s*from\s*(['"])[^'"]+\1)?\s*;?/g, ' ')
     .replace(/\bexport\s*\{\s*\}\s*;?/g, ' ')
@@ -482,25 +495,42 @@ function stripDiagnosticCalls(source) {
 function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
   const cleaned = stripDiagnosticCalls(source);
   const code = maskJavaScriptNonCode(cleaned);
-  // 1. Direct non-diagnostic call arguments (e.g. `canUseField(access, entity, field, DATA_RECORD_CREATE)`)
+  // Collect immutable local `const k = 'data.record.create'` / `const k = DATA_RECORD_CREATE` aliases
+  // inside this helper so `const k = 'data.record.create'; return evaluateField(a, e, f, k);` passes
+  // while unused `const hint = DATA_RECORD_CREATE; return check(a, e, f, META_FIELD_READ);` fails!
+  const keyAliases = new Set();
+  for (const decl of declarations(cleaned)) {
+    const rhs = unwrap(decl.expression);
+    if (keyTokenRegex.test(rhs) || keyAliases.has(rhs)) {
+      keyAliases.add(decl.name);
+    }
+  }
+  const matchesTokenOrAlias = (expr) => {
+    const value = unwrap(expr);
+    if (keyTokenRegex.test(value) || keyAliases.has(value)) return true;
+    // Also recognize token/alias nested in an argument container (e.g. `[DATA_RECORD_CREATE]` or `{ permissionKey: k }`)
+    const argMask = maskJavaScriptNonCode(value);
+    for (const idMatch of argMask.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
+      if (keyTokenRegex.test(idMatch[0]) || keyAliases.has(idMatch[0])) return true;
+    }
+    const litMatch = value.match(/(['"`])(data\.record\.create|meta\.field\.(?:create|update))\1/);
+    return Boolean(litMatch && keyTokenRegex.test(litMatch[0]));
+  };
+
+  // 1. Direct non-diagnostic call arguments
   if (calls(cleaned, identifier + '(?:\\.' + identifier + ')*').some(call =>
     !isDiagnosticCallArgument(code.slice(0, call.index))
-    && call.args.some(argument => keyTokenRegex.test(unwrap(argument))))) {
+    && call.args.some(matchesTokenOrAlias))) {
     return true;
   }
-  // 2. Identifier constant tokens checked on string-masked `code` (so `'Expected DATA_RECORD_CREATE'` NEVER matches!)
-  for (const match of code.matchAll(/\b(?:DATA_RECORD_CREATE|META_FIELD_CREATE|META_FIELD_UPDATE)\b/g)) {
-    if (keyTokenRegex.test(match[0]) && !isDiagnosticCallArgument(code.slice(0, match.index))) {
-      return true;
-    }
-  }
-  // 3. Exact quoted permission key literals ONLY in comparisons (`===`/`!==`/`==`/`!=`) or return expressions
-  const exactLiteralRe = /(?:===?|!==?|\breturn\b)\s*(['"`])(data\.record\.create|meta\.field\.(?:create|update))\1|(['"`])(data\.record\.create|meta\.field\.(?:create|update))\3\s*(?:===?|!==?)/g;
-  for (const match of cleaned.matchAll(exactLiteralRe)) {
-    const lit = match[2] ? `${match[1]}${match[2]}${match[1]}` : `${match[3]}${match[4]}${match[3]}`;
-    if (keyTokenRegex.test(lit) && !isDiagnosticCallArgument(code.slice(0, match.index))) {
-      return true;
-    }
+  // 2. Non-diagnostic comparisons (`===`/`!==`/`==`/`!=`) or direct `return` expressions
+  const consumedExprRe = /(?:===?|!==?|\breturn\b)\s*([A-Za-z_$][\w$]*|(['"`])(?:data\.record\.create|meta\.field\.(?:create|update))\2)|([A-Za-z_$][\w$]*|(['"`])(?:data\.record\.create|meta\.field\.(?:create|update))\4)\s*(?:===?|!==?)/g;
+  for (const match of cleaned.matchAll(consumedExprRe)) {
+    const token = match[1] ?? match[3];
+    if (!token || isDiagnosticCallArgument(code.slice(0, match.index))) continue;
+    // Ensure identifier tokens came from real code, not inside a string literal
+    if (/^[A-Za-z_$]/.test(token) && code.slice(match.index, match.index + match[0].length).indexOf(token) < 0) continue;
+    if (keyTokenRegex.test(token) || keyAliases.has(token)) return true;
   }
   return false;
 }

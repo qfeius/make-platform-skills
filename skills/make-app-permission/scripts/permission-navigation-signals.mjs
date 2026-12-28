@@ -231,10 +231,23 @@ function localDeclaration(context, name, at) {
 
 function hasAnyLocalBindingAt(context, name, at, ignoreDeclIndex = -1) {
   const scope = scopeAt(context.mask, at);
-  // Check const/let/var/function declarations in enclosing scopes before `at`
+  // 1. Direct declarations: `const|let|var|function name`
   for (const m of context.mask.matchAll(new RegExp(`\\b(?:const|let|var|function)\\s+(${esc(name)})\\b`, 'g'))) {
     if (m.index === ignoreDeclIndex || m.index >= at) continue;
     if (containsScope(scopeAt(context.mask, m.index), scope)) return true;
+  }
+  // 2. Destructured declarations: `const|let|var { hook: usePermission } = props` / `[a, b] = ...`
+  for (const m of context.mask.matchAll(/\b(?:const|let|var)\s*([{[ ])/g)) {
+    if (m.index === ignoreDeclIndex || m.index >= at) continue;
+    if (!containsScope(scopeAt(context.mask, m.index), scope)) continue;
+    let open = m.index + m[0].length - 1;
+    while (open < context.mask.length && /\s/.test(context.mask[open])) open++;
+    if (context.mask[open] !== '{' && context.mask[open] !== '[') continue;
+    const close = closingIndex(context.source, open);
+    if (close < 0 || close >= at) continue;
+    const bound = new Set();
+    extractDestructuredBindingNames(context.source.slice(open, close + 1), bound);
+    if (bound.has(name)) return true;
   }
   return false;
 }
@@ -251,11 +264,12 @@ function parameterShadow(context, name, start, at) {
 function metaEntityReadConstantValid(context, at) {
   if (parameterShadow(context, 'META_ENTITY_READ', 0, at)) return false;
   const scope = scopeAt(context.mask, at);
-  // Reject if `META_ENTITY_READ` is declared via let/var or to any value other than 'meta.entity.read'
+  // Reject if `META_ENTITY_READ` is declared via let/var or destructured binding (e.g. `const { key: META_ENTITY_READ } = props`)
   for (const m of context.mask.matchAll(/\b(?:let|var)\s+META_ENTITY_READ\b/g)) {
     if (m.index < at && containsScope(scopeAt(context.mask, m.index), scope)) return false;
   }
   const decl = localDeclaration(context, 'META_ENTITY_READ', at);
+  if (hasAnyLocalBindingAt(context, 'META_ENTITY_READ', at, decl ? decl.index : -1)) return false;
   if (!decl) return true;
   const val = unwrap(decl.expression);
   return val === "'meta.entity.read'" || val === '"meta.entity.read"';
@@ -263,6 +277,18 @@ function metaEntityReadConstantValid(context, at) {
 
 function canUseEntityOperationValidAt(context, at) {
   if (parameterShadow(context, 'canUseEntityOperation', 0, at)) return false;
+  // Reject destructured local shadowing (`const { fn: canUseEntityOperation } = props`)
+  for (const m of context.mask.matchAll(/\b(?:const|let|var)\s*([{[ ])/g)) {
+    if (m.index >= at || !containsScope(scopeAt(context.mask, m.index), scopeAt(context.mask, at))) continue;
+    let open = m.index + m[0].length - 1;
+    while (open < context.mask.length && /\s/.test(context.mask[open])) open++;
+    if (context.mask[open] !== '{' && context.mask[open] !== '[') continue;
+    const close = closingIndex(context.source, open);
+    if (close < 0 || close >= at) continue;
+    const bound = new Set();
+    extractDestructuredBindingNames(context.source.slice(open, close + 1), bound);
+    if (bound.has('canUseEntityOperation')) return false;
+  }
   return true;
 }
 
@@ -439,6 +465,7 @@ function delegatesDirectlyToCanUseEntityOperation(method, allEntries, memoDeps, 
   if (method.async) return false;
   if (method.params.length !== 2 || !method.params.every(isIdentifier)) return false;
   if (parameterShadow(context, 'canUseEntityOperation', 0, providerAt)) return false;
+  if (hasAnyLocalBindingAt(context, 'canUseEntityOperation', providerAt)) return false;
   const [entityParam, permissionParam] = method.params;
   const expression = extractBodyReturnExpression(method.body);
   if (!expression) return false;

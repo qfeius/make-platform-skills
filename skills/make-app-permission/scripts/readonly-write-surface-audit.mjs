@@ -500,6 +500,7 @@ function collectParamScopes(stripped, mask) {
 
 function collectAllDeclarations(source, mask) {
   const results = [];
+  // 1. Simple variable declarations: `const|let|var name[: Type] = expr`
   for (const match of mask.matchAll(new RegExp(`\\b(const|let|var)\\s+(${identifier})\\b`, 'g'))) {
     let cursor = match.index + match[0].length;
     while (cursor < mask.length && /\s/.test(mask[cursor])) cursor++;
@@ -530,11 +531,56 @@ function collectAllDeclarations(source, mask) {
       kind: match[1],
       name: match[2],
       expression: source.slice(start, end).trim(),
+      isDestructured: false,
       index: match.index,
       end,
     });
   }
-  return results;
+  // 2. Destructured variable declarations: `const|let|var { a, path: P } = expr` / `[a, b] = expr`
+  // Recorded with `isDestructured: true` so they properly shadow outer constants/Maps/setters!
+  for (const match of mask.matchAll(/\b(const|let|var)\s*([{[ ])/g)) {
+    let open = match.index + match[0].length - 1;
+    while (open < mask.length && /\s/.test(mask[open])) open++;
+    if (mask[open] !== '{' && mask[open] !== '[') continue;
+    const close = closingIndex(source, open);
+    if (close < 0) continue;
+    const patternText = source.slice(open, close + 1);
+    let cursor = close + 1;
+    while (cursor < mask.length && /\s/.test(mask[cursor])) cursor++;
+    if (mask[cursor] === ':') {
+      cursor++;
+      let depth = 0;
+      while (cursor < mask.length) {
+        const ch = mask[cursor];
+        if ('([{<'.includes(ch)) depth++;
+        else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+        else if (ch === '>' && mask[cursor - 1] !== '=') depth = Math.max(0, depth - 1);
+        else if (depth === 0 && ch === '=' && mask[cursor + 1] !== '>' && mask[cursor + 1] !== '=') break;
+        else if (depth === 0 && ch === ';') break;
+        cursor++;
+      }
+    }
+    if (mask[cursor] !== '=' || mask[cursor + 1] === '=' || mask[cursor + 1] === '>') continue;
+    let rhsStart = cursor + 1;
+    while (rhsStart < source.length && /[ \t]/.test(source[rhsStart])) rhsStart++;
+    const end = expressionEnd(source, mask, rhsStart);
+    const rhsExpr = source.slice(rhsStart, end).trim();
+    const bound = new Set();
+    extractDestructuredNames(patternText, bound);
+    for (const name of bound) {
+      results.push({
+        kind: match[1],
+        name,
+        expression: '',
+        isDestructured: true,
+        patternText,
+        rhsExpr,
+        index: match.index,
+        end,
+      });
+    }
+  }
+  return results.sort((a, b) => a.index - b.index);
 }
 
 function buildFileContext(entry) {
@@ -576,7 +622,7 @@ function visibleDeclaration(ctx, name, at) {
   const decl = ctx.decls
     .filter(item => item.name === name && item.end <= at && containsScope(scopeAt(ctx.mask, item.index), scope))
     .at(-1) ?? null;
-  if (!decl) return null;
+  if (!decl || decl.isDestructured) return null;
   if (isShadowedByParamAt(ctx, name, decl.index, at)) return null;
   if (decl.kind !== 'const' && isVariableReassigned(ctx, name, decl.end, at)) return null;
   return decl;
@@ -705,8 +751,44 @@ function resolveStringExpressionWithDecl(ctx, rawExpression, at, depth = 0) {
       const disjuncts = splitTopLevel(condText, '||');
       const matchedPart = disjuncts.map(part => unwrap(part).match(exactNegStartsWithRe)).find(Boolean);
       if (!matchedPart) continue;
-      const afterIf = guardMask.slice(closeParen + 1).trimStart();
-      if (!/^(?:throw\b|return\b|\{[^}]{0,120}\b(?:throw|return)\b)/.test(afterIf)) continue;
+      const afterIfIdx = closeParen + 1;
+      let bodyCursor = afterIfIdx;
+      while (bodyCursor < guardMask.length && /\s/.test(guardMask[bodyCursor])) bodyCursor++;
+      let unconditionallyTerminates = false;
+      let guardEndAbs = baseOffset + bodyCursor;
+      if (/^(?:throw|return)\b/.test(guardMask.slice(bodyCursor))) {
+        unconditionallyTerminates = true;
+        guardEndAbs = baseOffset + expressionEnd(guardSlice, guardMask, bodyCursor);
+      } else if (guardMask[bodyCursor] === '{') {
+        const blockClose = closingIndex(guardSlice, bodyCursor);
+        if (blockClose >= 0) {
+          guardEndAbs = baseOffset + blockClose + 1;
+          // Require an unconditional top-level `throw` or `return` statement inside `{ ... }`
+          // (reject nested `if (strict) return;` inside the guard block!).
+          const innerMask = guardMask.slice(bodyCursor + 1, blockClose);
+          let depth = 0;
+          let stmtStart = 0;
+          for (let j = 0; j <= innerMask.length; j++) {
+            const ch = innerMask[j];
+            if (j < innerMask.length && '([{'.includes(ch)) depth++;
+            else if (j < innerMask.length && ')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+            else if (depth === 0 && (j === innerMask.length || ch === ';' || ch === '\n')) {
+              const stmt = innerMask.slice(stmtStart, j).trim();
+              if (/^(?:throw|return)\b/.test(stmt)) {
+                unconditionallyTerminates = true;
+                break;
+              }
+              stmtStart = j + 1;
+            }
+          }
+        }
+      }
+      if (!unconditionallyTerminates) continue;
+      // Reject if `guardedTarget` (or its root object) is reassigned between the guard and `at`!
+      const afterGuardMask = ctx.mask.slice(guardEndAbs, at);
+      const targetRoot = guardedTarget.split('.')[0];
+      const reassignedTarget = new RegExp(`(?<![.\\w$])(?:${escapePattern(guardedTarget)}|${escapePattern(targetRoot)})\\s*=(?!=|>)`).test(afterGuardMask);
+      if (reassignedTarget) continue;
       let guardedPrefix = matchedPart[2];
       if (sliceMatch && guardedPrefix.startsWith(sliceMatch[3])) {
         guardedPrefix = guardedPrefix.slice(sliceMatch[3].length);
@@ -744,80 +826,73 @@ function resolveObjectExpression(ctx, rawExpression, at, depth = 0) {
   return resolveObjectExpressionWithDecl(ctx, rawExpression, at, depth).expr;
 }
 
-function collectObjectAliases(ctx, rootName, afterDeclEnd, at) {
-  const aliases = new Set([rootName]);
+// Track local aliases of `rootName` together with their valid interval `[start, end)`
+// (stopping at the first reassignment `alias = ...` so rebound aliases cannot affect the original object).
+function collectObjectAliasIntervals(ctx, rootName, afterDeclEnd, at) {
+  const firstReassign = (name, start) => {
+    const slice = ctx.mask.slice(start, at);
+    const m = slice.match(new RegExp(`(?<![.\\w$])${escapePattern(name)}\\s*=(?!=|>)`));
+    return m ? start + m.index : at;
+  };
+  const intervals = new Map([[rootName, { start: afterDeclEnd, end: firstReassign(rootName, afterDeclEnd) }]]);
   let changed = true;
   let guard = 0;
   while (changed && guard++ < 4) {
     changed = false;
     for (const decl of ctx.decls) {
-      if (decl.index < afterDeclEnd || decl.end > at) continue;
+      if (decl.isDestructured || decl.index < afterDeclEnd || decl.end > at) continue;
       const rhs = stripTypeAssertion(decl.expression);
-      if (aliases.has(rhs) && !aliases.has(decl.name)) {
-        aliases.add(decl.name);
+      const parent = intervals.get(rhs);
+      if (parent && decl.index >= parent.start && decl.index < parent.end && !intervals.has(decl.name)) {
+        intervals.set(decl.name, { start: decl.end, end: firstReassign(decl.name, decl.end) });
         changed = true;
       }
     }
   }
-  return aliases;
+  return intervals;
 }
 
-function isUnconditionalStraightLineStatement(ctx, declIndex, mutPos, useAt) {
-  const declScope = scopeAt(ctx.mask, declIndex);
-  const mutScope = scopeAt(ctx.mask, mutPos);
-  const useScope = scopeAt(ctx.mask, useAt);
-  if (mutScope.length !== declScope.length || !containsScope(declScope, mutScope) || !containsScope(mutScope, useScope)) {
-    return false;
-  }
-  // Reject braceless conditional / logical / ternary guards right before the mutation
-  const linePrefix = ctx.mask.slice(Math.max(declIndex, mutPos - 120), mutPos);
-  const lastStmtSep = Math.max(linePrefix.lastIndexOf(';'), linePrefix.lastIndexOf('{'), linePrefix.lastIndexOf('}'), linePrefix.lastIndexOf('\n'));
-  const beforeOnLine = linePrefix.slice(lastStmtSep + 1).trim();
-  if (/(?:\bif\s*\(|\belse\b|\bwhile\s*\(|\bfor\s*\(|\?|&&|\|\||:)$/.test(beforeOnLine)) return false;
-  if (/^\s*(?:if|else|while|for)\b/.test(beforeOnLine)) return false;
-  return true;
-}
-
-// Sound may-write mutation analysis for an options/props object (tracking aliases):
-// - Unconditional straight-line mutation in the exact same block performs strong update;
-// - Any conditional branch or nested function mutation ADDS to the possible values set
-//   (never allowed to erase an earlier write method/target!).
+// Monotonic fail-closed mutation analysis for an options/props object:
+// Post-declaration mutations ONLY ADD possible candidates (never erase or downgrade an earlier write),
+// eliminating alias rebinding, braceless `if`, and conditional `Object.assign` false-negative classes.
 function inspectObjectMutations(ctx, decl, at, propName) {
   if (!decl || decl.end >= at) return [];
   const afterDeclEnd = decl.end;
   const slice = ctx.runtimeSource.slice(afterDeclEnd, at);
   const sliceMask = ctx.runtimeMask.slice(afterDeclEnd, at);
-  const aliases = collectObjectAliases(ctx, decl.name, afterDeclEnd, at);
-  const aliasAlt = [...aliases].map(escapePattern).join('|');
+  const aliasIntervals = collectObjectAliasIntervals(ctx, decl.name, afterDeclEnd, at);
+  const aliasAlt = [...aliasIntervals.keys()].map(escapePattern).join('|');
   const targetLower = propName.toLowerCase();
   const events = [];
 
   // 1. Property assignments: `options.method = 'POST'` / `alias['method'] = 'POST'`
-  const propAssignRe = new RegExp(`(?<![.\\w$])(?:${aliasAlt})(?:\\s*\\.\\s*(${identifier})|\\s*\\[\\s*([^\\]]+)\\s*\\])\\s*=(?!=|>)`, 'g');
+  const propAssignRe = new RegExp(`(?<![.\\w$])(${aliasAlt})(?:\\s*\\.\\s*(${identifier})|\\s*\\[\\s*([^\\]]+)\\s*\\])\\s*=(?!=|>)`, 'g');
   for (const match of sliceMask.matchAll(propAssignRe)) {
     const absPos = afterDeclEnd + match.index;
-    const rawKey = match[1] ?? resolveStringExpression(ctx, slice.slice(match.index, match.index + match[0].length).match(/\[([^\]]+)\]/)?.[1] ?? '', absPos);
+    const interval = aliasIntervals.get(match[1]);
+    if (!interval || absPos < interval.start || absPos >= interval.end) continue;
+    const rawKey = match[2] ?? resolveStringExpression(ctx, slice.slice(match.index, match.index + match[0].length).match(/\[([^\]]+)\]/)?.[1] ?? '', absPos);
     const rhsStart = match.index + match[0].length;
     const rhsEnd = expressionEnd(slice, sliceMask, rhsStart);
     const rhs = slice.slice(rhsStart, rhsEnd).trim();
-    const unconditional = isUnconditionalStraightLineStatement(ctx, decl.index, absPos, at);
     if (!rawKey) {
-      events.push({ index: match.index, unconditional, candidate: { state: 'unresolved', expr: rhs, at: absPos } });
+      events.push({ index: match.index, candidate: { state: 'unresolved', expr: rhs, at: absPos } });
     } else if (rawKey.toLowerCase() === targetLower) {
-      events.push({ index: match.index, unconditional, candidate: { state: 'found', expr: rhs, at: afterDeclEnd + rhsStart } });
+      events.push({ index: match.index, candidate: { state: 'found', expr: rhs, at: afterDeclEnd + rhsStart } });
     }
   }
 
   // 2. `Object.assign(options, ...)` / `Object.assign(alias, ...)`
   for (const call of calls(slice, 'Object\\.assign')) {
-    if (!aliases.has(unwrap(call.args[0] ?? ''))) continue;
+    const targetName = unwrap(call.args[0] ?? '');
     const absPos = afterDeclEnd + call.index;
-    const unconditional = isUnconditionalStraightLineStatement(ctx, decl.index, absPos, at);
+    const interval = aliasIntervals.get(targetName);
+    if (!interval || absPos < interval.start || absPos >= interval.end) continue;
     for (const srcArg of call.args.slice(1)) {
       const resolved = extractObjectPropertyCandidates(ctx, srcArg, propName, absPos);
       for (const cand of resolved) {
         if (cand.state === 'found' || cand.state === 'unresolved') {
-          events.push({ index: call.index, unconditional, candidate: cand });
+          events.push({ index: call.index, candidate: cand });
         }
       }
     }
@@ -879,15 +954,11 @@ function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 
     }
   }
 
-  // Apply post-declaration mutations (strong update only when unconditional straight-line; weak union otherwise)
+  // Monotonic post-declaration mutations: ALWAYS union (never let a mutation erase an earlier write!)
   if (resolved.decl) {
     const events = inspectObjectMutations(ctx, resolved.decl, at, propName);
     for (const ev of events) {
-      if (ev.unconditional) {
-        current = [ev.candidate];
-      } else {
-        current = [...current, ev.candidate];
-      }
+      current = [...current, ev.candidate];
     }
   }
 
@@ -935,7 +1006,7 @@ export function classifyBusinessRoute(method, routePath) {
   const stripped = stripAppRoutePrefix(lower);
 
   // 1. Anchored non-business-record top-level namespaces (never match entity named `auth` under `/entities/auth/...`)
-  if (/^\/agent\/v1(?:\/|$)/.test(stripped)) return 'read_safe';
+  if (/^\/agent\/v1(?:\/|:param|$)/.test(stripped)) return 'read_safe';
   if (/^\/(?:auth|oauth)(?:\/|$)/.test(stripped)) return 'read_safe';
   if (/^\/(?:iam\/v1\/)?principal\/permission(?:\/|$)/.test(stripped)) return 'read_safe';
   if (/^\/meta\/v1\/schema(?:\/|$)/.test(stripped)) return 'read_safe';
@@ -1001,7 +1072,7 @@ export function isBusinessRecordWritePath(method, routePath) {
 function classifyUpstreamMakePath(routePath) {
   const clean = normalizePath(routePath).toLowerCase();
   const stripped = stripAppRoutePrefix(clean);
-  if (/^\/agent\/v1(?:\/|$)/.test(stripped)) return 'agent';
+  if (/^\/agent\/v1(?:\/|:param|$)/.test(stripped)) return 'agent';
   if (/^\/preset\/v1\/entity(?:\/|$)/.test(stripped)) return 'preset';
   if (/^\/(?:auth|oauth)(?:\/|$)/.test(stripped)) return 'read_only_upstream';
   if (/^\/(?:iam\/v1\/principal\/permission|meta\/v1\/schema|data\/v1\/(?:aggregate|user|download)|workflow\/v1\/(?:bpm-entity-definitions|bpm-start-config|bpm-timeline))(?:\/|$)/.test(stripped)) {
@@ -1065,6 +1136,11 @@ function extractTargetFromOptions(ctx, optionsExpr, at) {
     const makeTargetCands = extractObjectPropertyCandidates(ctx, hCand.expr, 'x-make-target', hCand.at);
     let sawResolved = false;
     for (const mt of makeTargetCands) {
+      if (mt.state === 'unresolved') {
+        hasHeadersUnresolved = true;
+        sawResolved = true;
+        continue;
+      }
       if (mt.state === 'found') {
         sawResolved = true;
         const cls = classifyTargetExpr(ctx, mt.expr, mt.at);
@@ -1189,7 +1265,12 @@ function collectProvenAgentRepoClasses(contexts) {
       const closeBrace = closingIndex(ctx.stripped, openBrace);
       if (closeBrace < 0) continue;
       const classBody = ctx.stripped.slice(openBrace + 1, closeBrace);
-      const upstreamCalls = calls(classBody, `(?:${identifier}\\.)*(?:fetchRaw|requestJson|fetch|request)`);
+      const upstreamCalls = calls(classBody, `(?:${identifier}\\.)*(?:fetchRaw|requestJson|fetch|request)`)
+        .filter(call => !isMethodOrFunctionDeclaration(ctx.stripped, ctx.mask, {
+          ...call,
+          index: openBrace + 1 + call.index,
+          end: openBrace + 1 + call.end,
+        }));
       if (!upstreamCalls.length) continue;
       const allAgentPrefixed = upstreamCalls.every(call => {
         const urlArg = call.args.length >= 2 ? unwrap(call.args[1]) : unwrap(call.args[0] ?? '');
@@ -1291,81 +1372,97 @@ function collectMountedSubRouterPrefixes(contexts) {
         if (importedFiles.has(ref)) {
           addFilePrefix(importedFiles.get(ref), prefix);
         } else {
-          // Bind local mount to the exact `const r = Router()` declaration in scope (never cross-contaminating another function's `r`).
+          // Bind local mount to the exact `const r = Router()` declaration OR enclosing function parameter scope
+          // (so `function mount(r) { app.use('/records', r); }` never contaminates `function other(r) { r.post('/auth/logout'); }`).
           const decl = visibleDeclaration(ctx, ref, call.index);
+          const paramScope = !decl
+            ? ctx.paramScopes.filter(s => s.bodyStart <= call.index && call.index < s.bodyEnd && s.params.has(ref)).at(-1)
+            : null;
           addLocalMount(ctx.resolvedFile, {
             prefix,
             varName: ref,
             declIndex: decl ? decl.index : -1,
-            scopeStart: -1,
-            scopeEnd: -1,
+            scopeStart: paramScope ? paramScope.bodyStart : -1,
+            scopeEnd: paramScope ? paramScope.bodyEnd : -1,
           });
         }
       }
     }
 
-    // Fastify: fastify.register(plugin, { prefix: '/records' }) — supports imported, local named function/const, AND inline async callback plugins!
+    // Fastify: fastify.register(plugin, { prefix: '/records' }) — supports imported, local named function/const,
+    // inline async callback plugins, AND multi-branch options.prefix candidates!
     for (const call of calls(ctx.stripped, `${identifier}(?:\\??\\.${identifier})*\\.register`)) {
       const rawPlugin = unwrap(call.args[0] ?? '');
-      const prefixProp = extractObjectPropertyResolved(ctx, call.args[1], 'prefix', call.index);
-      const prefix = prefixProp.state === 'found' ? resolveStringExpression(ctx, prefixProp.expr, prefixProp.at) : null;
-      if (!rawPlugin || !prefix) continue;
-
-      if (isIdentifier(rawPlugin)) {
-        if (importedFiles.has(rawPlugin)) {
-          addFilePrefix(importedFiles.get(rawPlugin), prefix);
-          continue;
+      if (!rawPlugin || !call.args[1]) continue;
+      const prefixCands = extractObjectPropertyCandidates(ctx, call.args[1], 'prefix', call.index);
+      const resolvedPrefixes = [];
+      let hasUnresolvedPrefix = false;
+      for (const cand of prefixCands) {
+        if (cand.state === 'found') {
+          const p = resolveStringExpression(ctx, cand.expr, cand.at);
+          if (p) resolvedPrefixes.push(p);
+          else hasUnresolvedPrefix = true;
+        } else if (cand.state === 'unresolved') {
+          hasUnresolvedPrefix = true;
         }
-        // Check local function declaration: `async function routes(r) { ... }`
-        let bound = false;
-        for (const scope of ctx.paramScopes) {
-          if (scope.fnName === rawPlugin && scope.firstParam) {
-            addLocalMount(ctx.resolvedFile, {
-              prefix,
-              varName: scope.firstParam,
-              declIndex: -1,
-              scopeStart: scope.bodyStart,
-              scopeEnd: scope.bodyEnd,
-            });
-            bound = true;
+      }
+      if (hasUnresolvedPrefix && !resolvedPrefixes.some(p => classifyBusinessRoute('post', joinPrefixes(p, '/')) === 'write')) {
+        addUnprovenMount(ctx.resolvedFile, call.index, `register(${rawPlugin}, ...) has unresolved mount prefix`);
+      }
+      for (const prefix of [...new Set(resolvedPrefixes)]) {
+        if (isIdentifier(rawPlugin)) {
+          if (importedFiles.has(rawPlugin)) {
+            addFilePrefix(importedFiles.get(rawPlugin), prefix);
+            continue;
           }
-        }
-        // Check local const arrow/function: `const routes = async (r) => { ... }`
-        if (!bound) {
-          const decl = visibleDeclaration(ctx, rawPlugin, call.index)
-            ?? ctx.decls.find(d => d.name === rawPlugin);
-          if (decl) {
-            const innerScope = ctx.paramScopes.find(scope => scope.headerStart >= decl.index && scope.bodyEnd <= decl.end + 2 && scope.firstParam);
-            if (innerScope) {
+          let bound = false;
+          for (const scope of ctx.paramScopes) {
+            if (scope.fnName === rawPlugin && scope.firstParam) {
               addLocalMount(ctx.resolvedFile, {
                 prefix,
-                varName: innerScope.firstParam,
+                varName: scope.firstParam,
                 declIndex: -1,
-                scopeStart: innerScope.bodyStart,
-                scopeEnd: innerScope.bodyEnd,
+                scopeStart: scope.bodyStart,
+                scopeEnd: scope.bodyEnd,
               });
               bound = true;
             }
           }
+          if (!bound) {
+            const decl = visibleDeclaration(ctx, rawPlugin, call.index)
+              ?? ctx.decls.find(d => !d.isDestructured && d.name === rawPlugin);
+            if (decl) {
+              const innerScope = ctx.paramScopes.find(scope => scope.headerStart >= decl.index && scope.bodyEnd <= decl.end + 2 && scope.firstParam);
+              if (innerScope) {
+                addLocalMount(ctx.resolvedFile, {
+                  prefix,
+                  varName: innerScope.firstParam,
+                  declIndex: -1,
+                  scopeStart: innerScope.bodyStart,
+                  scopeEnd: innerScope.bodyEnd,
+                });
+                bound = true;
+              }
+            }
+          }
+          if (!bound && classifyBusinessRoute('post', joinPrefixes(prefix, '/')) === 'write') {
+            addUnprovenMount(ctx.resolvedFile, call.index, `register(${rawPlugin}, { prefix: '${prefix}' }) plugin target could not be statically resolved`);
+          }
+          continue;
         }
-        if (!bound && classifyBusinessRoute('post', joinPrefixes(prefix, '/')) === 'write') {
-          addUnprovenMount(ctx.resolvedFile, call.index, `register(${rawPlugin}, { prefix: '${prefix}' }) plugin target could not be statically resolved`);
-        }
-        continue;
-      }
 
-      // Inline plugin callback: `fastify.register(async (r) => { r.post('/', save); }, { prefix: '/records' })`
-      const inlineScope = ctx.paramScopes.find(scope => scope.headerStart >= call.index && scope.bodyEnd <= call.end && scope.firstParam);
-      if (inlineScope) {
-        addLocalMount(ctx.resolvedFile, {
-          prefix,
-          varName: inlineScope.firstParam,
-          declIndex: -1,
-          scopeStart: inlineScope.bodyStart,
-          scopeEnd: inlineScope.bodyEnd,
-        });
-      } else if (classifyBusinessRoute('post', joinPrefixes(prefix, '/')) === 'write') {
-        addUnprovenMount(ctx.resolvedFile, call.index, `register(<plugin>, { prefix: '${prefix}' }) plugin callback could not be statically resolved`);
+        const inlineScope = ctx.paramScopes.find(scope => scope.headerStart >= call.index && scope.bodyEnd <= call.end && scope.firstParam);
+        if (inlineScope) {
+          addLocalMount(ctx.resolvedFile, {
+            prefix,
+            varName: inlineScope.firstParam,
+            declIndex: -1,
+            scopeStart: inlineScope.bodyStart,
+            scopeEnd: inlineScope.bodyEnd,
+          });
+        } else if (classifyBusinessRoute('post', joinPrefixes(prefix, '/')) === 'write') {
+          addUnprovenMount(ctx.resolvedFile, call.index, `register(<plugin>, { prefix: '${prefix}' }) plugin callback could not be statically resolved`);
+        }
       }
     }
   }
@@ -1550,7 +1647,10 @@ export function auditServiceReadOnlySurface(serviceEntries) {
         }
         return;
       }
-      if (argCount >= 2 && ROUTER_RECEIVER.test(receiverName) && !isLocalCollectionAt(ctx, receiverName, index)) {
+      const isKnownRouter = ROUTER_RECEIVER.test(receiverName)
+        || matchingLocalPrefixes(receiverName, index).length > 0
+        || crossFilePrefixes.size > 0;
+      if (argCount >= 2 && isKnownRouter && !isLocalCollectionAt(ctx, receiverName, index)) {
         recordUnproven(index, 'service_route_path_unproven', `${method.toUpperCase()} route on ${receiverName} has unresolved path (${unwrap(rawPathExpr)})`);
       }
     };
@@ -1632,6 +1732,13 @@ export function auditServiceReadOnlySurface(serviceEntries) {
       }
     }
 
+    // Pre-collect `router.use(...)` middleware spans in this file so `S1e` can verify
+    // when a `req.method === 'POST'` guard runs exclusively inside a sub-router mounted at `/agent/v1` (or `/auth`).
+    const routerUseSpans = calls(runtimeSource, `${identifier}(?:\\??\\.${identifier})*\\.use`).map(c => [c.index, c.end]);
+    const exclusivelySafeMountedRouter = crossFilePrefixes.size > 0
+      && [...crossFilePrefixes].every(p => classifyBusinessRoute('post', p) === 'read_safe')
+      && fileLocalMounts.length === 0;
+
     // S1e: Raw Node HTTP method dispatch (`req.method === 'POST' && req.url === '/records'`)
     for (const match of runtimeSource.matchAll(/\b(?:req|request)\s*\.\s*method\s*===?\s*(['"`])(POST|PUT|PATCH|DELETE)\1/gi)) {
       const method = match[2].toLowerCase();
@@ -1640,6 +1747,9 @@ export function auditServiceReadOnlySurface(serviceEntries) {
       if (pathLiterals.some(p => isBusinessRecordWritePath(method, p))) {
         const hit = pathLiterals.find(p => isBusinessRecordWritePath(method, p));
         recordWrite(match.index, 'service_raw_http_write_route', `raw HTTP ${method.toUpperCase()} ${hit}`);
+      } else if (exclusivelySafeMountedRouter && routerUseSpans.some(([s, e]) => match.index >= s && match.index <= e)) {
+        // Provably inside a sub-router middleware whose ONLY mount prefix(es) are verified read_safe (e.g. `/api/make/app/agent/v1`).
+        continue;
       } else if (pathLiterals.length === 0 || !pathLiterals.every(p => classifyBusinessRoute(method, p) === 'read_safe')) {
         if (!/createMakeAgentProxyMiddleware|authProxy|\/auth\/|\/oauth\/|\/agent\/v1/.test(snippet)) {
           recordUnproven(match.index, 'service_raw_http_method_unproven', `raw HTTP ${method.toUpperCase()} handler path could not be statically proved read-only`);
@@ -1650,21 +1760,26 @@ export function auditServiceReadOnlySurface(serviceEntries) {
     // S2: Call-level upstream Make Gateway / fetch / axios binding
     for (const call of calls(runtimeSource, `(?:${identifier}\\??\\.)*(?:requestJson|fetchRaw|fetch|request|axios|callMakeApi)`)) {
       if (isMethodOrFunctionDeclaration(runtimeSource, runtimeMask, call)) continue;
-      const receiver = call.name.split('.').slice(0, -1).join('.');
+      const callParts = call.name.split('.');
+      const methodTail = callParts.at(-1);
+      const receiver = callParts.slice(0, -1).join('.');
       let urlExpr = call.args[0] ?? '';
       let optsExpr = call.args[1] ?? '';
 
-      // Determine `(urlExpr, optsExpr)` honoring known Gateway 3-arg signature `(context, path, options)`
-      // even when `context` is a local object literal like `const ctx = {}`.
+      // Honor known 3-arg Gateway wrapper signature `(context, path, options)` FIRST
+      // (even if `context` happens to be a local object `{ url: '/auth/logout' }`).
+      const isKnownGatewayMethod = methodTail === 'fetchRaw' || methodTail === 'requestJson' || methodTail === 'callMakeApi';
       const arg0Obj = resolveObjectExpression(ctx, call.args[0], call.index);
-      const arg0UrlProp = arg0Obj ? extractObjectPropertyResolved(ctx, call.args[0], 'url', call.index) : { state: 'missing' };
-      const arg0PathProp = arg0Obj && arg0UrlProp.state === 'missing' ? extractObjectPropertyResolved(ctx, call.args[0], 'path', call.index) : arg0UrlProp;
       const arg1Obj = resolveObjectExpression(ctx, call.args[1], call.index);
       const arg1UrlProp = arg1Obj ? extractObjectPropertyResolved(ctx, call.args[1], 'url', call.index) : { state: 'missing' };
       const arg1PathProp = arg1Obj && arg1UrlProp.state === 'missing' ? extractObjectPropertyResolved(ctx, call.args[1], 'path', call.index) : arg1UrlProp;
 
-      if (arg0Obj && (call.args.length === 1 || arg0PathProp.state === 'found')) {
-        // Single-argument config object (`axios({ url, method })` / `request({ path, method })`)
+      if (isKnownGatewayMethod && call.args.length >= 3) {
+        urlExpr = call.args[1];
+        optsExpr = call.args[2];
+      } else if (call.args.length === 1 && arg0Obj) {
+        const arg0UrlProp = extractObjectPropertyResolved(ctx, call.args[0], 'url', call.index);
+        const arg0PathProp = arg0UrlProp.state === 'missing' ? extractObjectPropertyResolved(ctx, call.args[0], 'path', call.index) : arg0UrlProp;
         urlExpr = arg0PathProp.state === 'found' ? arg0PathProp.expr : '';
         optsExpr = call.args[0];
       } else if (call.args.length >= 2 && arg1Obj && arg1PathProp.state === 'found' && resolveStringExpression(ctx, call.args[0], call.index) === null) {
@@ -1672,7 +1787,6 @@ export function auditServiceReadOnlySurface(serviceEntries) {
         urlExpr = arg1PathProp.expr;
         optsExpr = call.args[1];
       } else if (call.args.length >= 3 && resolveStringExpression(ctx, call.args[0], call.index) === null) {
-        // Gateway 3-arg signature `(context, path, options)` (even if `context` is `const ctx = {}`)
         urlExpr = call.args[1];
         optsExpr = call.args[2];
       }
@@ -1855,34 +1969,46 @@ function collectJsxObjectProps(ctx, rawObjExpr, at, tagName, spreadLabel, propMa
       collectJsxObjectProps(ctx, nestedExpr, resolved.at, tagName, `${spreadLabel} -> ...${nestedExpr}`, propMap, unprovens, depth + 1);
       continue;
     }
-    // Computed property key: `['onCellEditCommit']: save` or `[key]: save` or `['onCellEditCommit']() {}`
-    if (trimmed.startsWith('[')) {
-      const closeBracket = closingIndex(trimmed, 0);
-      const keyExpr = closeBracket > 0 ? trimmed.slice(1, closeBracket) : '';
+    // Strip leading method/accessor modifiers (`async`, `get`, `set`, `*`) BEFORE parsing computed or identifier keys!
+    const strippedMod = trimmed.replace(/^(?:(?:async|get|set)\s+|\*\s*)+/, '').trim();
+    const hadModifier = strippedMod !== trimmed;
+
+    // Computed property key: `['onCellEditCommit']: save`, `async ['onCellEditCommit'](v) {}`, `get ['onCellEditCommit']() {}`, `[key]: save`
+    if (strippedMod.startsWith('[')) {
+      const closeBracket = closingIndex(strippedMod, 0);
+      const keyExpr = closeBracket > 0 ? strippedMod.slice(1, closeBracket) : '';
       const resolvedKey = resolveStringExpression(ctx, keyExpr, resolved.at);
       if (resolvedKey) {
-        const rest = trimmed.slice(closeBracket + 1).trim();
-        const val = rest.startsWith(':') ? unwrap(rest.slice(1)) : '<method>';
+        const rest = strippedMod.slice(closeBracket + 1).trim();
+        const val = (!hadModifier && rest.startsWith(':')) ? unwrap(rest.slice(1)) : '<method>';
         propMap.set(resolvedKey, { disabled: isJsxValueDisabled(val), val, index: at, detail: `<${tagName} {...${spreadLabel}}> contains ${resolvedKey}` });
       } else if (RECORD_TABLE_SURFACE.test(tagName)) {
         unprovens.push({ index: at, detail: `<${tagName} {...${spreadLabel}}> contains unresolved computed property [${keyExpr}]` });
       }
       continue;
     }
-    // Shorthand object method: `[async] onCellEditCommit(value) { ... }`
-    const methodMatch = trimmed.match(new RegExp(`^(?:async\\s+)?(${identifier})\\s*\\(`));
+    // Shorthand object method or getter/setter: `[async|get|set|*] onCellEditCommit(...) { ... }`
+    const methodMatch = strippedMod.match(new RegExp(`^(${identifier})\\s*(?:<[^>\n]*>\\s*)?\\(`));
     if (methodMatch) {
       const key = methodMatch[1];
       propMap.set(key, { disabled: false, val: '<method>', index: at, detail: `<${tagName} {...${spreadLabel}}> contains ${key}()` });
       continue;
     }
     const pair = splitTopLevel(trimmed, ':');
-    const key = pair[0].trim().replace(/^['"`]|['"`]$/g, '');
+    const rawKey = pair[0].trim();
+    const key = rawKey.replace(/^['"`]|['"`]$/g, '');
+    if (!isIdentifier(key) && !isSingleQuotedLiteral(rawKey)) {
+      if (RECORD_TABLE_SURFACE.test(tagName)) {
+        unprovens.push({ index: at, detail: `<${tagName} {...${spreadLabel}}> contains unrecognized property syntax (${rawKey})` });
+      }
+      continue;
+    }
     const val = pair.length >= 2 ? unwrap(pair.slice(1).join(':')) : key;
     propMap.set(key, { disabled: isJsxValueDisabled(val), val, index: at, detail: `<${tagName} {...${spreadLabel}}> contains ${key}` });
   }
 
-  // Merge post-declaration mutations on the local props variable (branch-safe may-write semantics)
+  // Monotonic post-declaration mutations on local props variable:
+  // ONLY activate write props or emit UNPROVEN — NEVER disable an already-active write prop!
   if (resolved.decl) {
     for (const prop of [...propNames, 'editApplyMode']) {
       const events = inspectObjectMutations(ctx, resolved.decl, at, prop);
@@ -1894,12 +2020,8 @@ function collectJsxObjectProps(ctx, rawObjExpr, at, tagName, spreadLabel, propMa
           continue;
         }
         const val = unwrap(ev.candidate.expr ?? '');
-        const disabled = isJsxValueDisabled(val);
-        if (ev.unconditional) {
-          propMap.set(prop, { disabled, val, index: at, detail: `<${tagName} {...${spreadLabel}}> mutates ${prop}` });
-        } else if (!disabled) {
-          // Conditional write mutation activates the prop; conditional disable cannot erase an earlier write!
-          propMap.set(prop, { disabled: false, val, index: at, detail: `<${tagName} {...${spreadLabel}}> conditionally mutates ${prop}` });
+        if (!isJsxValueDisabled(val)) {
+          propMap.set(prop, { disabled: false, val, index: at, detail: `<${tagName} {...${spreadLabel}}> mutates ${prop}` });
         }
       }
     }
@@ -1986,13 +2108,40 @@ function scanJsxWriteSurfaces(ctx) {
 
 function isReactStateSetterAt(ctx, name, at) {
   const scope = scopeAt(ctx.mask, at);
+  let latestUseStateIdx = -1;
   const re = new RegExp(`\\bconst\\s*\\[\\s*${identifier}\\s*,\\s*${escapePattern(name)}\\s*\\]\\s*=\\s*(?:React\\.)?useState\\b`, 'g');
   for (const match of ctx.mask.matchAll(re)) {
     if (match.index < at && containsScope(scopeAt(ctx.mask, match.index), scope) && !isShadowedByParamAt(ctx, name, match.index, at)) {
-      return true;
+      latestUseStateIdx = match.index;
     }
   }
-  return false;
+  if (latestUseStateIdx < 0) return false;
+  // Reject if a later local declaration (including `const { setRowData } = table`) shadows the outer React setter!
+  const shadowedByInnerDecl = ctx.decls.some(d =>
+    d.name === name
+    && d.index > latestUseStateIdx
+    && d.end <= at
+    && containsScope(scopeAt(ctx.mask, d.index), scope));
+  return !shadowedByInnerDecl;
+}
+
+function collectAliasedCanvasSetters(ctx) {
+  const aliases = new Map();
+  for (const decl of ctx.decls) {
+    if (!decl.isDestructured || !decl.patternText?.startsWith('{')) continue;
+    const inner = decl.patternText.slice(1, -1);
+    for (const entry of splitTopLevel(inner, ',')) {
+      const pair = splitTopLevel(splitTopLevel(entry.trim(), '=')[0].trim(), ':');
+      if (pair.length === 2) {
+        const key = pair[0].trim().replace(/^['"`]|['"`]$/g, '');
+        const alias = pair[1].trim();
+        if ((key === 'setRowData' || key === 'setCellData') && isIdentifier(alias)) {
+          aliases.set(alias, key);
+        }
+      }
+    }
+  }
+  return aliases;
 }
 
 function isTypeOnlyImportClause(importClause) {
@@ -2130,11 +2279,13 @@ export function auditUiReadOnlySurface(uiEntries) {
         recordWrite(match.index, 'ui_canvas_custom_edit', 'CanvasTable customEdit handler');
       }
     }
-    // Catch both member calls (`tableRef.current.setRowData(...)`) and destructured calls (`const { setRowData } = table; setRowData(...)`),
-    // while skipping proven React `const [rowData, setRowData] = useState(...)` state setters.
-    for (const call of calls(runtimeSource, `(?:${identifier}\\??\\.)*(?:setCellData|setRowData)`)) {
+    // Catch member calls (`tableRef.current.setRowData(...)`), destructured calls (`const { setRowData } = table; setRowData(...)`),
+    // AND renamed destructuring (`const { setRowData: commit } = table; commit(...)`), while skipping unshadowed React `useState` setters.
+    const setterAliases = collectAliasedCanvasSetters(ctx);
+    const setterNames = ['setCellData', 'setRowData', ...setterAliases.keys()].map(escapePattern).join('|');
+    for (const call of calls(runtimeSource, `(?:${identifier}\\??\\.)*(?:${setterNames})`)) {
       if (isMethodOrFunctionDeclaration(runtimeSource, ctx.runtimeMask, call)) continue;
-      if (!call.name.includes('.') && isReactStateSetterAt(ctx, call.name, call.index)) continue;
+      if (!call.name.includes('.') && !setterAliases.has(call.name) && isReactStateSetterAt(ctx, call.name, call.index)) continue;
       recordWrite(call.index, 'ui_canvas_cell_write', `CanvasTable ${call.name}() mutation`);
     }
 

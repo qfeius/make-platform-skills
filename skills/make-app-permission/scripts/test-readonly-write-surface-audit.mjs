@@ -195,6 +195,12 @@ test('Service write surfaces are rejected across P1-01..P1-05 and P2-01 cases', 
     ['uncalled inner function GET override does not erase outer POST (R3/P1-03)', [{ file: 'apps/service/src/app.ts', source: `const opts = { method: 'POST' }; function read() { opts.method = 'GET'; } fetch('/records', opts);` }]],
     ['aliased options object mutation to POST (R3/P1-03)', [{ file: 'apps/service/src/app.ts', source: `const opts = { method: 'GET' }; const alias = opts; alias.method = 'POST'; fetch('/records', opts);` }]],
     ['destructured param alias shadows outer Map for records.delete (R3/P1-04)', [{ file: 'apps/service/src/app.ts', source: `const records = new Map(); function save({ repo: records }) { records.delete(id); }` }]],
+    // Round 5 regressions (P1-B, P1-C, P1-D, P1-E):
+    ['rebound alias GET does not erase initial POST (R4/P1-B)', [{ file: 'apps/service/src/app.ts', source: `const opts = { method: 'POST' }; let alias = opts; alias = {}; alias.method = 'GET'; fetch('/records', opts);` }]],
+    ['braceless multiline if GET does not erase initial POST (R4/P1-B)', [{ file: 'apps/service/src/app.ts', source: `const opts = { method: 'POST' };\nif (read)\n  opts.method = 'GET';\nfetch('/records', opts);` }]],
+    ['Gateway fetchRaw 3-arg ignores ctx.url=/auth/logout (R4/P1-C)', [{ file: 'apps/service/src/app.ts', source: `const ctx = { url: '/auth/logout' }; gateway.fetchRaw(ctx, '/records', { method: 'POST' });` }]],
+    ['local destructuring shadows outer Map for records.delete (R4/P1-D)', [{ file: 'apps/service/src/app.ts', source: `const records = new Map(); function save(opts) { const { repo: records } = opts; records.delete(id); }` }]],
+    ['Fastify multi-branch options.prefix retains /records write (R4/P1-E)', [{ file: 'apps/service/src/app.ts', source: `async function routes(r) { r.post('/', save); }\nconst options = { prefix: '/records' };\nif (auth) { options.prefix = '/auth'; }\nfastify.register(routes, options);` }]],
   ]) {
     const res = auditServiceReadOnlySurface(entries);
     assert.ok(res.findings.length > 0, `${label}: expected WRITE_FOUND finding`);
@@ -212,6 +218,12 @@ test('unresolved Service write candidates produce UNPROVEN (never VERIFIED_READ_
     ['destructured param alias shadows outer auth const route (R3/P1-04)', [{ file: 'apps/service/src/app.ts', source: `const P = '/auth/logout'; function mount({ path: P }) { app.post(P, save); }` }]],
     ['Gateway fetchRaw with local ctx={} and unresolved DATA_PATH + opts (R3/P1-02)', [{ file: 'apps/service/src/app.ts', source: `const ctx = {}; gateway.fetchRaw(ctx, DATA_PATH, opts);` }]],
     ['Fastify register with unresolved external plugin on /records prefix (R3/P1-01)', [{ file: 'apps/service/src/app.ts', source: `fastify.register(externalPlugin, { prefix: '/records' });` }]],
+    // Round 5 regressions (P1-A, P1-C, P1-D, P1-E):
+    ['trailing unresolved spread in X-Make-Target headers (R4/P1-A)', [{ file: 'apps/service/src/app.ts', source: `function send(extra) { fetch('/data/v1/record', { method: 'POST', headers: { 'X-Make-Target': 'MakeService.GetResource', ...extra } }); }` }]],
+    ['conditional return inside startsWith guard block (R4/P1-C)', [{ file: 'apps/service/src/app.ts', source: `function send(req, strict) { if (!req.url.startsWith('/agent/v1/')) { if (strict) return; } fetch(req.url, { method: 'POST' }); }` }]],
+    ['reassigned req.url after startsWith guard (R4/P1-C)', [{ file: 'apps/service/src/app.ts', source: `function send(req) { if (!req.url.startsWith('/agent/v1/')) return; req.url = '/records'; fetch(req.url, { method: 'POST' }); }` }]],
+    ['local destructuring shadows outer auth const route (R4/P1-D)', [{ file: 'apps/service/src/app.ts', source: `const P = '/auth/logout'; function mount(opts) { const { path: P } = opts; app.post(P, save); }` }]],
+    ['mounted Fastify plugin param r with unresolved suffix route (R4/P1-E)', [{ file: 'apps/service/src/app.ts', source: `async function routes(r) { r.post(suffix, save); }\nfastify.register(routes, { prefix: '/records' });` }]],
   ]) {
     const res = auditServiceReadOnlySurface(entries);
     assert.equal(res.findings.length, 0, `${label}: should not claim definite write`);
@@ -287,6 +299,13 @@ test('UI write surfaces are rejected across P1-01, P1-02, P1-05 cases', () => {
     ['UI CanvasTable nested shorthand method onCellEditCommit (R3/P1-05)', `const props = { ...{ onCellEditCommit(value) { save(value); } } }; export const P = () => <CanvasTable {...props} />;`],
     ['UI CanvasTable static computed prop onCellEditCommit (R3/P1-05)', `const props = { ['onCellEditCommit']: save }; export const P = () => <CanvasTable {...props} />;`],
     ['UI destructured table setRowData mutation (R3/P2-04)', `const { setRowData } = table; setRowData(rows);`],
+    // Round 5 regressions (P1-B, P1-F, P2-C):
+    ['UI braceless multiline if does not disable onCellEditCommit (R4/P1-B)', `const props = { onCellEditCommit: save };\nif (read)\n  props.onCellEditCommit = undefined;\nexport const P = () => <CanvasTable {...props} />;`],
+    ['UI Object.assign with conditional patch does not disable onCellEditCommit (R4/P1-B)', `const props = { onCellEditCommit: save }; const patch = {}; if (read) { patch.onCellEditCommit = undefined; } Object.assign(props, patch); export const P = () => <CanvasTable {...props} />;`],
+    ['UI CanvasTable async computed method onCellEditCommit (R4/P1-F)', `const props = { async ['onCellEditCommit'](value) { save(value); } }; export const P = () => <CanvasTable {...props} />;`],
+    ['UI CanvasTable getter onCellEditCommit (R4/P1-F)', `const props = { get onCellEditCommit() { return save; } }; export const P = () => <CanvasTable {...props} />;`],
+    ['UI inner destructured setRowData shadows outer React useState setter (R4/P2-C)', `const [rows, setRowData] = useState([]); function save() { const { setRowData } = table; setRowData(rows); }`],
+    ['UI renamed destructuring setRowData: commit (R4/P2-C)', `const { setRowData: commit } = table; commit(rows);`],
   ]) {
     const res = auditUiReadOnlySurface([{ file: 'apps/ui/src/pages/ObjectPage.tsx', source }]);
     assert.ok(res.findings.length > 0, `${label}: expected UI WRITE_FOUND finding`);
@@ -301,6 +320,8 @@ test('unresolved UI write candidates produce UNPROVEN (P1-01, P1-05)', () => {
     ['unresolved options in fetch to /records', `fetch('/api/make/app/entities/order/records', externalOpts);`],
     ['conjunctive startsWith && strict guard cannot prove /agent/v1 (R3/P1-02)', `function send(req, strict) { if (!req.url.startsWith('/agent/v1/') && strict) return; fetch(req.url, { method: 'POST' }); }`],
     ['CanvasTable dynamic computed key in spread props (R3/P1-05)', `const props = { [dynamicKey]: save }; export const P = () => <CanvasTable {...props} />;`],
+    ['UI trailing unresolved spread in X-Make-Target headers (R4/P1-A)', `function send(extra) { fetch('/data/v1/record', { method: 'POST', headers: { 'X-Make-Target': 'MakeService.GetResource', ...extra } }); }`],
+    ['UI conditional return inside startsWith guard block (R4/P1-C)', `function send(req, strict) { if (!req.url.startsWith('/agent/v1/')) { if (strict) return; } fetch(req.url, { method: 'POST' }); }`],
   ]) {
     const res = auditUiReadOnlySurface([{ file: 'apps/ui/src/pages/ObjectPage.tsx', source }]);
     assert.equal(res.findings.length, 0, `${label}: should not claim definite write`);
@@ -342,6 +363,52 @@ test('R9 & R10: local sub-router, raw HTTP branches, default GET fetch, React se
         function otherScoped() {
           const r = Router();
           r.post('/auth/logout', logout);
+        }
+        function mountParam(r) {
+          app.use('/records', r);
+          r.get('/', list);
+        }
+        function otherParam(r) {
+          r.post('/auth/logout', logout);
+        }
+      `,
+    },
+    {
+      file: 'apps/service/src/make-client/assistant.ts',
+      source: `
+        export class MakeAppAssistantRepository {
+          async request(context, request, signal) {
+            return this.gateway.fetchRaw(context, \`/agent/v1\${request.path}\`, { method: request.method, headers: request.headers, signal });
+          }
+        }
+      `,
+    },
+    {
+      file: 'apps/service/src/routes/assistant.ts',
+      source: `
+        import { Router } from 'express';
+        import { createMakeAgentProxyMiddleware } from '@qfei-design/make-ai-assistant/server';
+        import type { MakeAppAssistantRepository } from '../make-client/assistant.js';
+        export const createAssistantRouter = (assistant: Pick<MakeAppAssistantRepository, 'request'>, appKey: string) => {
+          const router = Router();
+          router.use((req, res, next) => {
+            if (req.method === 'POST' && req.path === '/session') return next();
+            res.sendStatus(404);
+          });
+          router.use(createMakeAgentProxyMiddleware({
+            appKey,
+            request: (ctx, upstreamReq, signal) => assistant.request(ctx, upstreamReq, signal),
+          }));
+          return router;
+        };
+      `,
+    },
+    {
+      file: 'apps/service/src/mount-agent.ts',
+      source: `
+        import { createAssistantRouter } from './routes/assistant.js';
+        export function mountAgent(app, assistant, appKey) {
+          app.use('/api/make/app/agent/v1', createAssistantRouter(assistant, appKey));
         }
       `,
     },

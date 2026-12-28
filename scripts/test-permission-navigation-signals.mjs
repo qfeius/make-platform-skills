@@ -201,6 +201,8 @@ for (const [label, mutateShell, mutateProvider] of [
   ['consumer shadows hook via destructuring alias { hook: usePermission } (R3/P1-06)', s => s.replace('export const AppShell = () =>', 'export const AppShell = ({ entities, hook: usePermission }) =>'), p => p],
   ['consumer shadows META_ENTITY_READ via destructuring alias (R3/P1-06)', s => s.replace('export const AppShell = () =>', 'export const AppShell = ({ key: META_ENTITY_READ }) =>'), p => p],
   ['provider shadows canUseEntityOperation via destructuring alias (R3/P1-06)', s => s, p => p.replace('export const PermissionProvider = ({ children }) =>', 'export const PermissionProvider = ({ children, fn: canUseEntityOperation }) =>')],
+  ['consumer shadows hook via local destructuring { hook: usePermission } = props (R4/P1-D)', s => s.replace('const permission = usePermission();', 'const { hook: usePermission } = props;\n    const permission = usePermission();'), p => p],
+  ['provider shadows canUseEntityOperation via local destructuring (R4/P1-D)', s => s, p => p.replace('const value = useMemo', 'const { fn: canUseEntityOperation } = props;\n    const value = useMemo')],
 ]) test(`context-hook canUse rejects: ${label}`, () => {
   assert.equal(navigationGate([entry(mutateShell(validShell), shellFile), entry(mutateProvider(validProvider), providerFile)]), false);
 });
