@@ -1711,13 +1711,47 @@ try {
 
   const readOnlyWithUiWrite = createFixture('readonly-ui-write-surface', {
     ...readOnlyFiles,
-    page: `${readOnlyFiles.page}\nasync function hiddenCreate(v) { return auth.api.post('/app/entities/order/records', v); }`,
+    page: `${readOnlyFiles.page}\nasync function hiddenCreate(v) { return auth.api.post<Order>('/app/entities/order/records', v); }`,
   });
   write(path.join(readOnlyWithUiWrite, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
   const uiWriteOut = runAudit(readOnlyWithUiWrite, { args: ['--config', 'readonly-audit.json'], expectFailure: true });
   assert.match(uiWriteOut, /read_only_host_has_write_surface/);
 
-  // Read-only mode must still enforce all read-side gates and anti-footgun rules.
+  // P1-01: Unresolved write candidate must return REVIEW_REQUIRED (exit 2), never PASS.
+  const readOnlyUnproven = createFixture('readonly-unproven-write-candidate', {
+    ...readOnlyFiles,
+    service: `${readOnlyFiles.service}\nexport function registerExtra(app) { app.post(EXTERNAL_ROUTE, handler); }`,
+  });
+  write(path.join(readOnlyUnproven, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  const unprovenRes = spawnSync(process.execPath, [auditScript, readOnlyUnproven, '--config', 'readonly-audit.json'], { encoding: 'utf8' });
+  assert.equal(unprovenRes.status, 2, `unresolved write candidate must exit 2 REVIEW_REQUIRED, got ${unprovenRes.status}:\n${unprovenRes.stdout}`);
+  assert.match(unprovenRes.stdout, /status: REVIEW_REQUIRED/);
+  assert.match(unprovenRes.stdout, /read_only_write_surface_unproven/);
+
+  // P1-06: Empty Service file, empty UI file, .mts write route, and config.symbols masking must ALL fail closed.
+  const emptyServiceRoot = createFixture('readonly-empty-service-file', {
+    ...readOnlyFiles,
+    service: '',
+  });
+  write(path.join(emptyServiceRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  assert.match(runAudit(emptyServiceRoot, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), /no_service_source/);
+
+  const mtsWriteRoot = createFixture('readonly-mts-write-route', readOnlyFiles);
+  write(path.join(mtsWriteRoot, 'apps/service/src/handler.mts'), `export function mount(app) { app.post('/records', save); }`);
+  write(path.join(mtsWriteRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  assert.match(runAudit(mtsWriteRoot, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), /read_only_host_has_write_surface/);
+
+  const symbolsMaskWriteRoot = createFixture('readonly-symbols-cannot-mask-write', {
+    ...readOnlyFiles,
+    page: `${readOnlyFiles.page}\nasync function sneaky(raw) { return createRecord(raw); }`,
+  });
+  write(path.join(symbolsMaskWriteRoot, 'readonly-audit.json'), JSON.stringify({
+    recordWriteMode: 'read-only',
+    symbols: { canReadEntityField: 'createRecord' },
+  }));
+  assert.match(runAudit(symbolsMaskWriteRoot, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), /read_only_host_has_write_surface/);
+
+  // Read-only mode must still enforce all read-side gates and anti-footgun rules (including P2-02 object methods & commented keys).
   for (const [name, overrides, expectedFailure] of [
     ['readonly-missing-nav-gate', { page: readOnlyFiles.page.replace('visible={canViewEntity}', 'visible={canReadRecord}') }, /entity_navigation_not_gated_by_meta_entity_read/],
     ['readonly-missing-route-gate', { router: readOnlyFiles.router.replace('if (!canViewEntity) return <Result status="403" title="forbidden" />;', '') }, /entity_route_not_gated_by_meta_entity_read/],
@@ -1725,6 +1759,8 @@ try {
     ['readonly-missing-schema-refresh', { page: readOnlyFiles.page.replace('await refreshSchema();', '') }, /permission_refresh_does_not_refresh_schema/],
     ['readonly-broken-legacy-update-helper', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canUpdateEntityField(access, entityKey, fieldKey) { return evaluateField(access, entityKey, fieldKey, 'meta.field.update'); }` }, /business_field_edit_uses_metadata_update/],
     ['readonly-broken-legacy-create-helper', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(access, entityKey, fieldKey) { return evaluateField(access, entityKey, fieldKey, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
+    ['readonly-broken-object-method-helpers', { permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField(a, e, f) { return evaluateField(a, e, f, META_FIELD_READ); }, canUpdateEntityField(a, e, f) { return evaluateField(a, e, f, 'meta.field.update'); } };` }, /business_field_edit_uses_metadata_update/],
+    ['readonly-commented-create-key', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(a, e, f) { /* DATA_RECORD_CREATE */ return evaluateField(a, e, f, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
     ['readonly-create-fields-fallback', { service: `${readOnlyFiles.service}\nconst schema = { createFields: entity.createFields ?? fields };` }, /create_fields_fallback_to_visible_fields/],
     ['readonly-stringified-field-access', { permissionModel: readOnlyFiles.permissionModel.replace('normalizeFieldAccessStates(fieldAccess[fieldKey])', '[String(fieldAccess[fieldKey])]') }, /field_access_state_stringified/],
   ]) {

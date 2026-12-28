@@ -145,11 +145,52 @@ export function unwrap(source) {
   return value;
 }
 
+// Skip balanced TypeScript generic type arguments `<...>` without mistaking
+// function-type arrows `=>` or comparisons for closing angle brackets.
+export function skipTypeArguments(source, mask, start) {
+  let cursor = start;
+  while (cursor < mask.length && /\s/.test(mask[cursor])) cursor++;
+  if (mask[cursor] !== '<') return -1;
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  for (let i = cursor; i < mask.length; i++) {
+    const ch = mask[i];
+    if (ch === '(') { parenDepth++; continue; }
+    if (ch === ')') { if (--parenDepth < 0) return -1; continue; }
+    if (ch === '{') { braceDepth++; continue; }
+    if (ch === '}') { if (--braceDepth < 0) return -1; continue; }
+    if (ch === '[') { bracketDepth++; continue; }
+    if (ch === ']') { if (--bracketDepth < 0) return -1; continue; }
+    if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      if (ch === '=' && mask[i + 1] === '>') { i++; continue; }
+      if (ch === ';') return -1;
+      if (ch === '<') { angleDepth++; continue; }
+      if (ch === '>') {
+        angleDepth--;
+        if (angleDepth === 0) return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
 export function parseCall(source) {
   const value = unwrap(source);
-  const match = value.match(new RegExp(`^(${identifier}(?:\\.${identifier})*)\\s*\\(`));
-  if (!match || closingIndex(value,match[0].length - 1) !== value.length - 1) return null;
-  return {name:match[1], args:splitTopLevel(value.slice(match[0].length,-1),',')};
+  const match = value.match(new RegExp(`^(${identifier}(?:\\.${identifier})*)`));
+  if (!match) return null;
+  const mask = codeMask(value);
+  let open = match[0].length;
+  while (open < value.length && /\s/.test(value[open])) open++;
+  if (mask[open] === '<') {
+    const afterGeneric = skipTypeArguments(value, mask, open);
+    if (afterGeneric < 0) return null;
+    open = afterGeneric;
+    while (open < value.length && /\s/.test(value[open])) open++;
+  }
+  if (value[open] !== '(' || closingIndex(value, open) !== value.length - 1) return null;
+  return { name: match[1], args: splitTopLevel(value.slice(open + 1, -1), ',') };
 }
 
 // Offsets are preserved when masking literals, so matches cannot come from
@@ -160,20 +201,87 @@ export function codeMask(source) {
 
 export function calls(source, namePattern) {
   const mask = codeMask(source);
-  return [...mask.matchAll(new RegExp(`\\b(${namePattern})\\s*\\(`,'g'))].flatMap(match => {
-    const open = match.index + match[0].length - 1;
-    const end = closingIndex(source,open);
+  return [...mask.matchAll(new RegExp(`\\b(${namePattern})(?=\\s*[<(])`, 'g'))].flatMap(match => {
+    let open = match.index + match[0].length;
+    while (open < mask.length && /\s/.test(mask[open])) open++;
+    if (mask[open] === '<') {
+      const afterGeneric = skipTypeArguments(source, mask, open);
+      if (afterGeneric < 0) return [];
+      open = afterGeneric;
+      while (open < mask.length && /\s/.test(mask[open])) open++;
+    }
+    if (mask[open] !== '(') return [];
+    const end = closingIndex(source, open);
     if (end < 0) return [];
-    return [{name:match[1],index:match.index,end:end + 1,args:splitTopLevel(source.slice(open + 1,end),',')}];
+    return [{ name: match[1], index: match.index, end: end + 1, args: splitTopLevel(source.slice(open + 1, end), ',') }];
   });
 }
 
+function expressionEnd(source, mask, start) {
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let lineStart = start;
+  for (let i = start; i < mask.length; i++) {
+    const ch = mask[i];
+    if (ch === '(') { parenDepth++; continue; }
+    if (ch === ')') { if (parenDepth > 0) parenDepth--; else return i; continue; }
+    if (ch === '[') { bracketDepth++; continue; }
+    if (ch === ']') { if (bracketDepth > 0) bracketDepth--; else return i; continue; }
+    if (ch === '{') { braceDepth++; continue; }
+    if (ch === '}') { if (braceDepth > 0) braceDepth--; else return i; continue; }
+    if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (ch === ';') return i;
+      if (ch === '\n' || ch === '\r') {
+        const before = mask.slice(lineStart, i).trimEnd();
+        const nextIndex = ch === '\r' && mask[i + 1] === '\n' ? i + 2 : i + 1;
+        const after = mask.slice(nextIndex).trimStart();
+        if (!before) { lineStart = nextIndex; continue; }
+        const continuesBefore = /(?:=>|\?\?|\|\||&&|\*\*|===|!==|==|!=|<=|>=|[+\-*/%&|^<>=?:,.])$/.test(before)
+          || /\b(?:as|satisfies|in|instanceof|new|typeof|void|delete|await|yield)$/.test(before);
+        const continuesAfter = /^(?:\?\.|[.? :,]|\?\?|\|\||&&|\*\*|===|!==|==|!=|<=|>=|[+\-*/%&|^<>=]|(?:as|satisfies|in|instanceof)\b)/.test(after);
+        if (!continuesBefore && !continuesAfter) return i;
+        lineStart = nextIndex;
+      }
+    }
+  }
+  return source.length;
+}
+
 export function declarations(source) {
-  return [...codeMask(source).matchAll(new RegExp(`\\bconst\\s+(${identifier})\\s*=\\s*`,'g'))].map(match => {
-    const start = match.index + match[0].length;
-    const expression = splitTopLevel(source.slice(start),';')[0];
-    return {name:match[1],expression,index:match.index,end:start + expression.length};
-  });
+  const mask = codeMask(source);
+  const results = [];
+  for (const match of mask.matchAll(new RegExp(`\\bconst\\s+(${identifier})\\b`, 'g'))) {
+    let cursor = match.index + match[0].length;
+    while (cursor < mask.length && /\s/.test(mask[cursor])) cursor++;
+    // Optional TypeScript type annotation: `const name: Type = expr`
+    if (mask[cursor] === ':') {
+      cursor++;
+      let depth = 0;
+      let foundEq = false;
+      while (cursor < mask.length) {
+        const ch = mask[cursor];
+        if ('([{<'.includes(ch)) depth++;
+        else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+        else if (ch === '>' && mask[cursor - 1] !== '=') depth = Math.max(0, depth - 1);
+        else if (depth === 0 && ch === '=' && mask[cursor + 1] !== '>' && mask[cursor + 1] !== '=') {
+          foundEq = true;
+          break;
+        } else if (depth === 0 && ch === ';') {
+          break;
+        }
+        cursor++;
+      }
+      if (!foundEq) continue;
+    }
+    if (mask[cursor] !== '=' || mask[cursor + 1] === '=' || mask[cursor + 1] === '>') continue;
+    let start = cursor + 1;
+    while (start < source.length && /[ \t]/.test(source[start])) start++;
+    const end = expressionEnd(source, mask, start);
+    const expression = source.slice(start, end).trim();
+    results.push({ name: match[1], expression, index: match.index, end });
+  }
+  return results;
 }
 
 function possibleTruths(source, atom) {

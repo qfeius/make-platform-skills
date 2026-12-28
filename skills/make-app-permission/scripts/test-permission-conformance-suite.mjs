@@ -225,6 +225,33 @@ try {
   assert.equal(readOnlyPass.status, 0, readOnlyPass.output);
   assert.match(readOnlyPass.output, /permission conformance: PASS \(\d+ cases; read-only\)/);
 
+  // P2-04: Shared --config JSON derives read-only mode consistently with audit-make-app-permission.mjs.
+  const readOnlyConfigFile = path.join(tempRoot, 'readonly-config.json');
+  fs.writeFileSync(readOnlyConfigFile, JSON.stringify({ recordWriteMode: 'read-only' }));
+  const readOnlyConfigPass = runSuite(readOnlyCorrectAdapter, ['--config', readOnlyConfigFile]);
+  assert.equal(readOnlyConfigPass.status, 0, readOnlyConfigPass.output);
+  assert.match(readOnlyConfigPass.output, /permission conformance: PASS \(\d+ cases; read-only\)/);
+
+  const readWriteConfigFile = path.join(tempRoot, 'readwrite-config.json');
+  fs.writeFileSync(readWriteConfigFile, JSON.stringify({ recordWriteMode: 'read-write' }));
+  const readWriteConfigRejectsReadOnlyAdapter = runSuite(readOnlyCorrectAdapter, ['--config', readWriteConfigFile]);
+  assert.equal(readWriteConfigRejectsReadOnlyAdapter.status, 1);
+  assert.match(readWriteConfigRejectsReadOnlyAdapter.output, /adapter_function_missing/);
+
+  const conflictingFlags = runSuite(readOnlyCorrectAdapter, ['--config', readWriteConfigFile, '--read-only']);
+  assert.equal(conflictingFlags.status, 2);
+  assert.match(conflictingFlags.output, /Conflicting options/);
+
+  const invalidModeConfigFile = path.join(tempRoot, 'invalid-mode-config.json');
+  fs.writeFileSync(invalidModeConfigFile, JSON.stringify({ recordWriteMode: 'skip' }));
+  const invalidModeConfigResult = runSuite(readOnlyCorrectAdapter, ['--config', invalidModeConfigFile]);
+  assert.equal(invalidModeConfigResult.status, 2);
+  assert.match(invalidModeConfigResult.output, /recordWriteMode/);
+
+  const missingConfigResult = runSuite(readOnlyCorrectAdapter, ['--config', path.join(tempRoot, 'missing.json')]);
+  assert.equal(missingConfigResult.status, 2);
+  assert.match(missingConfigResult.output, /Cannot read config JSON/);
+
   const readOnlyMissingReadField = writeAdapter('readonly-incomplete.mjs', `
     import { normalizeAccess, canUseEntityOperation } from './correct.mjs';
     export { normalizeAccess, canUseEntityOperation };
@@ -240,7 +267,65 @@ try {
   `);
   const readOnlyBrokenResult = runSuite(readOnlyBrokenAdapter, ['--read-only']);
   assert.notEqual(readOnlyBrokenResult.status, 0);
-  assert.match(readOnlyBrokenResult.output, /invalid_requested_identifiers_fail_closed|read_dimension_access_states/);
+  assert.match(readOnlyBrokenResult.output, /field_read_does_not_leak_across_entities|invalid_requested_identifiers_fail_closed|read_dimension_access_states/);
+
+  // P1-09: Read-only conformance must catch leaked create->read, dropped creatable members,
+  // dropped write rows, ignored entity/field deny, and cross-row wildcard override.
+  for (const [name, source, expectedFailure] of [
+    [
+      'readonly-create-grants-read',
+      correctAdapterSource.replace(
+        "export const canReadEntityField = (access, entityKey, fieldKey) => fieldAllowed(access, entityKey, fieldKey, 'meta.field.read', new Set(['editable', 'readonly', 'partialMask', 'fullMask']));",
+        "export const canReadEntityField = (access, entityKey, fieldKey) => fieldAllowed(access, entityKey, fieldKey, 'meta.field.read', new Set(['editable', 'readonly', 'partialMask', 'fullMask'])) || fieldAllowed(access, entityKey, fieldKey, 'data.record.create', new Set(['creatable']));",
+      ),
+      /record_create_field_access_does_not_grant_meta_read/,
+    ],
+    [
+      'readonly-drops-creatable-member',
+      correctAdapterSource.replace(
+        'return [...new Set(states.map(state => state.trim()))];',
+        "return [...new Set(states.map(state => state.trim()).filter(state => state !== 'creatable'))];",
+      ),
+      /principal_multi_value_access_is_operation_specific/,
+    ],
+    [
+      'readonly-drops-update-row',
+      correctAdapterSource.replace(
+        "          'data.record.update',\n",
+        '',
+      ),
+      /selected_write_row_malformed_poisons_read_snapshot/,
+    ],
+    [
+      'readonly-ignores-meta-entity-deny',
+      correctAdapterSource.replace(
+        "return !matched.some((item) => item.effect === 'deny') && matched.some((item) => item.effect === 'allow');",
+        "return (permissionKey === 'meta.entity.read' || !matched.some((item) => item.effect === 'deny')) && matched.some((item) => item.effect === 'allow');",
+      ),
+      /entity_metadata_deny_overrides_wildcard/,
+    ],
+    [
+      'readonly-ignores-meta-field-deny',
+      correctAdapterSource.replace(
+        "if (matched.some((item) => item.effect === 'deny')) return false;",
+        "if (permissionKey !== 'meta.field.read' && matched.some((item) => item.effect === 'deny')) return false;",
+      ),
+      /field_read_deny_overrides_wildcard/,
+    ],
+    [
+      'readonly-wildcard-overrides-named-hidden',
+      correctAdapterSource.replace(
+        "const exact = maps.filter(fields => Object.hasOwn(fields, fieldKey));\n      const states = exact.length\n        ? exact.flatMap(fields => fields[fieldKey])\n        : maps.flatMap(fields => fields['*'] ?? []);",
+        "const states = maps.flatMap(fields => [...(fields[fieldKey] ?? []), ...(fields['*'] ?? [])]);",
+      ),
+      /named_field_restriction_overrides_wildcard_across_rows|principal_array_wildcard_keeps_named_restrictions_and_operation_bounds/,
+    ],
+  ]) {
+    assert.notEqual(source, correctAdapterSource, `${name} mutation must change fixture`);
+    const result = runSuite(writeAdapter(`${name}.mjs`, source), ['--read-only']);
+    assert.notEqual(result.status, 0, `${name} must fail in --read-only mode`);
+    assert.match(result.output, expectedFailure);
+  }
 
   const unknownFlagResult = runSuite(readOnlyCorrectAdapter, ['--skip-writes']);
   assert.equal(unknownFlagResult.status, 2);

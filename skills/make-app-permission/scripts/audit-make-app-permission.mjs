@@ -46,16 +46,21 @@ const sharedUiRuntimeFiles = config.sharedRoots
   : collectExistingSourceFiles(['apps/packages/permission-runtime/src', 'packages/permission-runtime/src']);
 const uiRuntimeFiles = [...new Set([...uiFiles, ...sharedUiRuntimeFiles])].filter(isRuntimeSourceFile);
 const serviceFiles = sourceRoots(config.serviceRoots, ['apps/service/src', 'apps/service', 'service/src', 'server/src']).flatMap(collectSourceFiles).filter(isRuntimeSourceFile);
-const uiRuntimeText = readJoined(uiRuntimeFiles);
-const serviceText = readJoined(serviceFiles);
+const readErrors = [];
+const rawUiSources = uiRuntimeFiles.map(file => readFile(file));
+const rawServiceSources = serviceFiles.map(file => readFile(file));
+const uiRuntimeText = rawUiSources.map(normalizeSymbols).join('\n');
+const serviceText = rawServiceSources.map(normalizeSymbols).join('\n');
 
-const uiSources = uiRuntimeFiles.map(file => normalizeSymbols(readFile(file)));
+const uiSources = rawUiSources.map(normalizeSymbols);
 const signals = runtimeSignals(uiSources);
 const failures = [];
 const warnings = [];
 const reviews = [];
 const recordWriteMode = config.recordWriteMode ?? 'read-write';
+let readOnlyStatus = 'NOT_REQUESTED';
 let verifiedReadOnly = false;
+let waiveWriteExistence = false;
 let readOnlySummary;
 let createSummary;
 
@@ -64,30 +69,54 @@ checkReadOnlyWriteSurface();
 checkServiceContract();
 checkUiContract();
 await checkAdministratorFeedback();
-warnings.push(...auditScopedRouteFeedback(uiRuntimeFiles.map(file => ({
-  file: path.relative(root, file), source: fs.readFileSync(file, 'utf8'),
+warnings.push(...auditScopedRouteFeedback(uiRuntimeFiles.map((file, index) => ({
+  file: path.relative(root, file), source: rawUiSources[index],
 }))));
 
 printResult();
 process.exit(failures.length > 0 ? 1 : reviews.length > 0 ? 2 : 0);
 
+function hasExecutableSource(files, sources) {
+  return files.some((file, index) => stripComments(sources[index] ?? '').trim().length > 0);
+}
+
 function checkReadOnlyWriteSurface() {
   if (recordWriteMode !== 'read-only') return;
-  const hasUiRuntime = uiFiles.filter(isRuntimeSourceFile).length > 0;
-  const hasServiceRuntime = serviceFiles.length > 0;
-  if (!hasUiRuntime || !hasServiceRuntime) return;
+  const uiAppFiles = uiFiles.filter(isRuntimeSourceFile);
+  const uiAppSources = uiAppFiles.map(file => rawUiSources[uiRuntimeFiles.indexOf(file)] ?? '');
+  const hasUiRuntime = hasExecutableSource(uiAppFiles, uiAppSources);
+  const hasServiceRuntime = hasExecutableSource(serviceFiles, rawServiceSources);
+  if (!hasUiRuntime || !hasServiceRuntime || readErrors.length > 0) {
+    readOnlyStatus = 'REJECTED_MISSING_SOURCE';
+    readOnlySummary = 'record write mode: read-only REJECTED (missing, empty, or unreadable UI/Service runtime sources)';
+    return;
+  }
+  // Always scan RAW production sources (never symbol-normalized UI text) so config.symbols
+  // cannot mask mutation calls such as createRecord.
   const uiEntries = uiRuntimeFiles.map((file, index) => ({
     file: path.relative(root, file),
-    source: uiSources[index],
+    source: rawUiSources[index],
   }));
-  const serviceEntries = serviceFiles.map((file) => ({
+  const serviceEntries = serviceFiles.map((file, index) => ({
     file: path.relative(root, file),
-    source: readFile(file),
+    source: rawServiceSources[index],
   }));
   const surface = auditReadOnlyWriteSurface(uiEntries, serviceEntries);
-  if (surface.verifiedReadOnly) {
+  readOnlyStatus = surface.status;
+  if (surface.status === 'VERIFIED_READ_ONLY') {
     verifiedReadOnly = true;
+    waiveWriteExistence = true;
     readOnlySummary = 'record write mode: read-only (verified zero business record write surfaces: ui=0, service=0)';
+    return;
+  }
+  if (surface.status === 'UNPROVEN') {
+    waiveWriteExistence = true;
+    readOnlySummary = `record write mode: read-only UNPROVEN (unverified write candidates: ui=${surface.uiUnproven.length}, service=${surface.serviceUnproven.length}; review required — not a pass)`;
+    for (const candidate of surface.unproven) {
+      reviews.push(
+        `read_only_write_surface_unproven: ${candidate.file}:${candidate.line}: ${candidate.detail}; cannot auto-verify read-only mode without proving this boundary does not write business records`,
+      );
+    }
     return;
   }
   readOnlySummary = `record write mode: read-only REJECTED (detected business record write surfaces: ui=${surface.uiFindings.length}, service=${surface.serviceFindings.length})`;
@@ -127,11 +156,16 @@ async function checkAdministratorFeedback() {
 }
 
 function checkSourceRoots() {
-  if (uiFiles.filter(isRuntimeSourceFile).length === 0) {
-    failures.push('no_ui_source: cannot find UI source under apps/ui/src, apps/ui, ui/src, or src');
+  for (const err of readErrors) {
+    failures.push(`source_file_unreadable: ${err}`);
   }
-  if (serviceFiles.length === 0) {
-    failures.push('no_service_source: single-app permission enforcement requires a Service proxy to Make IAM');
+  const uiAppFiles = uiFiles.filter(isRuntimeSourceFile);
+  const uiAppSources = uiAppFiles.map(file => rawUiSources[uiRuntimeFiles.indexOf(file)] ?? '');
+  if (uiAppFiles.length === 0 || !hasExecutableSource(uiAppFiles, uiAppSources)) {
+    failures.push('no_ui_source: cannot find non-empty UI runtime source under apps/ui/src, apps/ui, ui/src, or src');
+  }
+  if (serviceFiles.length === 0 || !hasExecutableSource(serviceFiles, rawServiceSources)) {
+    failures.push('no_service_source: single-app permission enforcement requires a non-empty Service proxy to Make IAM');
   }
 }
 
@@ -177,7 +211,7 @@ function checkServiceContract() {
   if (!/(x-forwarded-host|X-Forwarded-Host)/i.test(serviceText)) {
     warnings.push('forwarded_host_not_obvious: could not find forwarded host handling for gateway calls');
   }
-  if (!verifiedReadOnly && !/createFields/.test(serviceText)) {
+  if (!waiveWriteExistence && !/createFields/.test(serviceText)) {
     failures.push('create_fields_contract_missing: Service schema normalization must preserve createFields independently from visible fields');
   }
   if (/createFields\s*:\s*[^,;\n]*(?:\?\?|\|\|)\s*(?:[^,;\n]*\.)?fields\b/.test(serviceText)) {
@@ -230,7 +264,7 @@ function checkUiContract() {
   }
   checkProviderOrder();
 
-  for (const key of verifiedReadOnly ? ['read'] : ['read', 'create', 'update', 'delete']) {
+  for (const key of waiveWriteExistence ? ['read'] : ['read', 'create', 'update', 'delete']) {
     if (!new RegExp(`data\\.record\\.${key}`).test(uiRuntimeText)) {
       failures.push(`operation_key_missing_${key}: UI permission model must include data.record.${key}`);
     }
@@ -248,13 +282,13 @@ function checkUiContract() {
   if (!/(canReadEntityField|visibleFieldsForEntity|visibleFieldKeys|META_FIELD_READ|meta\.field\.read)/.test(uiRuntimeText)) {
     failures.push('field_visibility_helper_missing: UI must evaluate field visibility from meta.field.read');
   }
-  if (!verifiedReadOnly && !/(canUpdateEntityField|editableFieldKeysForEntity|editableFieldNames|DATA_RECORD_UPDATE|data\.record\.update)/.test(uiRuntimeText)) {
+  if (!waiveWriteExistence && !/(canUpdateEntityField|editableFieldKeysForEntity|editableFieldNames|DATA_RECORD_UPDATE|data\.record\.update)/.test(uiRuntimeText)) {
     failures.push('field_edit_helper_missing: UI must evaluate field editability from the record operation and fieldAccess');
   }
   if (uiSources.flatMap(source => extractNamedFunctionSources(source, 'canUpdateEntityField')).some(hasMetadataUpdateCall)) {
     failures.push('business_field_edit_uses_metadata_update: business field edit must use the record update operation and its fieldAccess, without metadata fallback grants');
   }
-  if (!verifiedReadOnly && !/(canCreateEntityField|creatableFieldKeysForEntity)/.test(uiRuntimeText)) {
+  if (!waiveWriteExistence && !/(canCreateEntityField|creatableFieldKeysForEntity)/.test(uiRuntimeText)) {
     failures.push('create_field_permission_helper_missing: UI must evaluate create fields from data.record.create and createFields');
   }
   if (
@@ -269,14 +303,15 @@ function checkUiContract() {
       `field_access_state_stringified: validate fieldAccess members explicitly; preserve supported array semantics instead of coercing arrays to text (${stringificationFiles.join(', ')})`,
     );
   }
-  const hasCreateFieldHelperDefinition = uiSources.some(source => extractNamedFunctionSources(source, 'canCreateEntityField').length > 0);
-  if ((!verifiedReadOnly || hasCreateFieldHelperDefinition) && !namedFunctionUsesPermissionKey(uiSources, 'canCreateEntityField', /(?:DATA_RECORD_CREATE|data\.record\.create)/)) {
+  const createFieldHelperSources = uiSources.flatMap(source => extractNamedFunctionSources(source, 'canCreateEntityField'));
+  if ((!waiveWriteExistence || createFieldHelperSources.length > 0)
+    && (createFieldHelperSources.length === 0 || !createFieldHelperSources.every(fn => /(?:DATA_RECORD_CREATE|data\.record\.create)/.test(stripComments(fn))))) {
     failures.push('create_field_permission_key_missing: create-field permission must use data.record.create');
   }
-  if (namedFunctionUsesPermissionKey(uiSources, 'canCreateEntityField', /(?:META_FIELD_(?:CREATE|UPDATE)|meta\.field\.(?:create|update))/)) {
+  if (createFieldHelperSources.some(fn => /(?:META_FIELD_(?:CREATE|UPDATE)|meta\.field\.(?:create|update))/.test(stripComments(fn)))) {
     failures.push('create_field_permission_uses_wrong_field_dimension: metadata field operations do not grant record creation');
   }
-  if (!verifiedReadOnly && !/createFields/.test(uiRuntimeText)) {
+  if (!waiveWriteExistence && !/createFields/.test(uiRuntimeText)) {
     failures.push('create_fields_contract_missing: UI schema and create form must preserve and consume createFields');
   }
   if (/createFields\s*(?:\?\?\s*|\|\|\s*)(?:[^;\n]*\.)?fields\b/.test(uiRuntimeText)) {
@@ -328,7 +363,7 @@ function checkUiContract() {
   if (!hasRecordRowsClearSignal(uiRuntimeText) && !signals.rows) {
     failures.push('record_rows_not_cleared_on_read_revoke: denied data.record.read must render an empty row set and clear cached record values');
   }
-  if (!verifiedReadOnly) {
+  if (!waiveWriteExistence) {
     if (!/DATA_RECORD_CREATE|data\.record\.create/.test(uiRuntimeText) || !/(onCreate|openCreate|canCreate)/.test(uiRuntimeText)) {
       failures.push('create_gate_missing: create entry/handler must be gated by create permission');
     }
@@ -662,14 +697,17 @@ function hasEditableFieldsRuntimeConsumption(text) {
 function extractNamedFunctionSources(text, functionName) {
   const escapedName = functionName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const declaration = new RegExp(
-    String.raw`(?:function\s+${escapedName}\b|(?:const|let|var)\s+${escapedName}\b)`,
-    'g',
+    String.raw`(?:function\s+${escapedName}\b|(?:const|let|var)\s+${escapedName}\b|(?:^|[{,;\n]\s*)(?:(?:public|private|protected|static|readonly|async)\s+)*${escapedName}\s*(?:\([^)]*\)\s*(?::\s*[^={\n]+)?\{|:\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^={\n]+)?=>|:\s*(?:async\s*)?function\b))`,
+    'gm',
   );
   const sources = [];
   const code = maskJavaScriptNonCode(text);
 
   for (const match of code.matchAll(declaration)) {
     const start = match.index ?? 0;
+    const prefix = code.slice(Math.max(0, start - 20), start);
+    // Avoid matching call expressions like `return canCreateEntityField(...)`
+    if (/(?:return|await|new|\.)\s*$/.test(prefix)) continue;
     const arrowIndex = code.indexOf('=>', start);
     const braceIndex = code.indexOf('{', start);
     const isArrow = arrowIndex >= 0 && (braceIndex < 0 || arrowIndex < braceIndex);
@@ -684,8 +722,8 @@ function extractNamedFunctionSources(text, functionName) {
         const bodyEnd = findMatchingBraceEnd(code, bodyStart);
         sources.push(text.slice(start, bodyEnd));
       } else {
-        const statementEnd = code.indexOf(';', bodyStart);
-        sources.push(text.slice(start, statementEnd < 0 ? text.length : statementEnd + 1));
+        const end = findArrowExpressionEnd(code, bodyStart);
+        sources.push(text.slice(start, end));
       }
       continue;
     }
@@ -696,6 +734,21 @@ function extractNamedFunctionSources(text, functionName) {
   }
 
   return sources;
+}
+
+function findArrowExpressionEnd(code, start) {
+  let depth = 0;
+  for (let i = start; i < code.length; i += 1) {
+    const ch = code[i];
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) return i;
+      depth -= 1;
+    } else if (depth === 0 && (ch === ';' || ch === ',')) {
+      return i + 1;
+    }
+  }
+  return code.length;
 }
 
 function findMatchingBraceEnd(text, openingIndex) {
@@ -1038,12 +1091,13 @@ function shouldSkipDir(name) {
 }
 
 function isSourceFile(file) {
-  return /\.(cjs|mjs|js|jsx|ts|tsx|json|html|vue|svelte)$/i.test(file);
+  return /\.(?:[cm]?[jt]s|[jt]sx|json|html|vue|svelte)$/i.test(file);
 }
 
 function isRuntimeSourceFile(file) {
   const basename = path.basename(file);
-  return !/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(basename)
+  return !/\.d\.[cm]?ts$/i.test(basename)
+    && !/\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(basename)
     && !/\.(?:stories|story|mock|fixture)\.[cm]?[jt]sx?$/i.test(basename)
     && !/(?:^|[/\\])(?:__tests__|test|tests|__mocks__|mocks?|__fixtures__|fixtures?)(?:[/\\]|$)/i.test(file);
 }
@@ -1055,7 +1109,8 @@ function readJoined(files) {
 function readFile(file) {
   try {
     return fs.readFileSync(file, 'utf8');
-  } catch {
+  } catch (error) {
+    readErrors.push(`${path.relative(root, file)}: ${error instanceof Error ? error.message : String(error)}`);
     return '';
   }
 }

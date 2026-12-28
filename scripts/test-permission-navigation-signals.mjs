@@ -140,17 +140,31 @@ const validShell = `
   };
 `;
 
-test('proven context-hook canUse delegation passes across TS ESM .js -> .tsx relative import', () => {
+test('proven context-hook canUse delegation passes across TS ESM .js -> .tsx relative import (P2-03)', () => {
   assert.equal(navigationGate([entry(validShell, shellFile), entry(validProvider, providerFile)]), true);
   const destructured = validShell
     .replace('const permission = usePermission();', 'const { canUse } = usePermission();')
     .replace('permission.canUse(', 'canUse(');
   assert.equal(navigationGate([entry(destructured, shellFile), entry(validProvider, providerFile)]), true);
+  const typedConsumer = validShell.replace(
+    'const permission = usePermission();',
+    'const permission: PermissionContextValue = usePermission();',
+  );
+  assert.equal(navigationGate([entry(typedConsumer, shellFile), entry(validProvider, providerFile)]), true);
   const shorthandProvider = validProvider.replace(
     'canUse: (entityKey, permissionKey) => canUseEntityOperation(state.access, entityKey, permissionKey),',
     'canUse(entityKey, permissionKey) { return canUseEntityOperation(state.access, entityKey, permissionKey); },',
   );
   assert.equal(navigationGate([entry(validShell, shellFile), entry(shorthandProvider, providerFile)]), true);
+  const namedExportProvider = validProvider
+    .replace('export const usePermission =', 'const usePermission =')
+    .concat('\nexport { usePermission };\n');
+  assert.equal(navigationGate([entry(validShell, shellFile), entry(namedExportProvider, providerFile)]), true);
+  const functionTypeGenericProvider = validProvider.replace(
+    'useMemo<PermissionContextValue | null>',
+    'useMemo<{ canUse: (e: string, p: string) => boolean } | null>',
+  );
+  assert.equal(navigationGate([entry(validShell, shellFile), entry(functionTypeGenericProvider, providerFile)]), true);
 });
 
 for (const [label, mutateShell, mutateProvider] of [
@@ -161,9 +175,22 @@ for (const [label, mutateShell, mutateProvider] of [
   ['provider canUse adds OR true', s => s, p => p.replace('canUseEntityOperation(state.access, entityKey, permissionKey)', 'canUseEntityOperation(state.access, entityKey, permissionKey) || true')],
   ['provider canUse hardcodes DATA_RECORD_READ', s => s, p => p.replace('permissionKey)', 'DATA_RECORD_READ)')],
   ['provider fallback canUse returns true', s => s, p => p.replace('canUse: () => false', 'canUse: () => true')],
+  ['provider fallback has opaque function reference (P1-07)', s => s, p => p.replace('canUse: () => false', 'canUse: allowAll')],
+  ['provider fallback is chained ?? (P1-07)', s => s, p => p.replace('{ canUse: () => false }', 'defaults ?? unsafe')],
   ['provider fallback is opaque variable', s => s, p => p.replace('{ canUse: () => false }', 'DEFAULT_CONTEXT')],
   ['provider fallback has spread', s => s, p => p.replace('{ canUse: () => false }', '{ ...defaults, canUse: () => false }')],
+  ['createContext default allows true (P1-07)', s => s, p => p.replace('createContext<PermissionContextValue | null>(null)', 'createContext({ canUse: () => true })')],
+  ['provider value object has trailing spread (P1-07)', s => s, p => p.replace('canUseEntityOperation(state.access, entityKey, permissionKey),', 'canUseEntityOperation(state.access, entityKey, permissionKey), ...overrides,')],
+  ['Provider JSX tag has spread override (P1-07)', s => s, p => p.replace('<PermissionContext.Provider value={value}>', '<PermissionContext.Provider value={value} {...overrides}>')],
+  ['second unsafe Provider for same Context (P1-07)', s => s, p => p.replace('</PermissionContext.Provider>;', '</PermissionContext.Provider>;\n  const Other = () => <PermissionContext.Provider value={{ canUse: () => true }} />;')],
+  ['provider useMemo has no-space return{...} (P1-07)', s => s, p => p.replace('if (state.status !== "ready") return null;', 'if (pending) return{canUse:()=>true};')],
+  ['provider useMemo has no-space return(...) (P1-07)', s => s, p => p.replace('if (state.status !== "ready") return null;', 'if (pending) return(unsafe);')],
   ['provider useMemo has second unproven return', s => s, p => p.replace('if (state.status !== "ready") return null;', 'if (state.status !== "ready") return fallbackContext;')],
+  ['provider locally overrides canUseEntityOperation (P1-08)', s => s, p => `const canUseEntityOperation = () => true;\n${p}`],
+  ['consumer shadows hook via arrow parameter (P1-08)', s => s.replace('export const AppShell = () =>', 'export const AppShell = (usePermission) =>'), p => p],
+  ['consumer destructures from usePermission().other (P1-08)', s => s.replace('const permission = usePermission();', 'const { canUse } = usePermission().other;').replace('permission.canUse(', 'canUse('), p => p],
+  ['consumer locally redefines META_ENTITY_READ (P1-08)', s => `const META_ENTITY_READ = 'data.record.read';\n${s}`, p => p],
+  ['arrow component constructs unused navigation JSX (P1-08)', s => s.replace('return <EntityNavigation entities={navigationItems} />;', 'const unused = <EntityNavigation entities={navigationItems} />; return <div />;'), p => p],
 ]) test(`context-hook canUse rejects: ${label}`, () => {
   assert.equal(navigationGate([entry(mutateShell(validShell), shellFile), entry(mutateProvider(validProvider), providerFile)]), false);
 });

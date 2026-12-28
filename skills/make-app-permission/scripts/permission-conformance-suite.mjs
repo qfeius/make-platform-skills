@@ -1,32 +1,64 @@
 #!/usr/bin/env node
 // make-app-permission contract version: 0.4.11
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+const USAGE = 'Usage: node permission-conformance-suite.mjs <adapter-module> [--config <json-file>] [--read-only]';
+const failUsage = (message) => {
+  console.error(message);
+  console.error(USAGE);
+  process.exit(2);
+};
+
 const cliArgs = process.argv.slice(2);
 let adapterPath;
-let readOnlyMode = false;
-for (const arg of cliArgs) {
+let configFile;
+let readOnlyFlag = false;
+for (let i = 0; i < cliArgs.length; i++) {
+  const arg = cliArgs[i];
   if (arg === '--read-only') {
-    readOnlyMode = true;
+    readOnlyFlag = true;
+  } else if (arg === '--config') {
+    if (!cliArgs[i + 1] || configFile) failUsage('--config requires one JSON file');
+    configFile = cliArgs[++i];
   } else if (arg.startsWith('-')) {
-    console.error(`Unknown option: ${arg}`);
-    console.error('Usage: node permission-conformance-suite.mjs <adapter-module> [--read-only]');
-    process.exit(2);
+    failUsage(`Unknown option: ${arg}`);
   } else if (!adapterPath) {
     adapterPath = arg;
   } else {
-    console.error('Expected one adapter module path');
-    console.error('Usage: node permission-conformance-suite.mjs <adapter-module> [--read-only]');
-    process.exit(2);
+    failUsage('Expected one adapter module path');
   }
 }
 
-if (!adapterPath) {
-  console.error('Usage: node permission-conformance-suite.mjs <adapter-module> [--read-only]');
-  process.exit(2);
+if (!adapterPath) failUsage('Missing adapter module path');
+
+let configRecordWriteMode;
+if (configFile) {
+  const resolvedConfig = path.resolve(configFile);
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(resolvedConfig, 'utf8'));
+  } catch (error) {
+    failUsage(`Cannot read config JSON ${resolvedConfig}: ${error instanceof Error ? error.message : error}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    failUsage(`Config must be a JSON object: ${resolvedConfig}`);
+  }
+  if (parsed.recordWriteMode !== undefined) {
+    if (parsed.recordWriteMode !== 'read-write' && parsed.recordWriteMode !== 'read-only') {
+      failUsage('Config "recordWriteMode" must be "read-write" or "read-only"');
+    }
+    configRecordWriteMode = parsed.recordWriteMode;
+  }
 }
+
+if (readOnlyFlag && configRecordWriteMode === 'read-write') {
+  failUsage('Conflicting options: --read-only cannot be combined with config "recordWriteMode": "read-write"');
+}
+
+const readOnlyMode = readOnlyFlag || configRecordWriteMode === 'read-only';
 
 let adapter;
 try {
@@ -660,7 +692,7 @@ const cases = [
   }],
 ];
 
-const readOnlyCases = [
+const sharedReadCases = [
   ['operation_read_exact_allows', () => {
     const current = access(permission('data.record.read'));
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
@@ -670,6 +702,11 @@ const readOnlyCases = [
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
     assert.equal(adapter.canUseEntityOperation(current, 'invoice', 'data.record.read'), false);
   }],
+  ['field_read_does_not_leak_across_entities', () => {
+    const current = access(permission('meta.field.read', { fieldAccess: { title: 'readonly' } }));
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+    assert.equal(adapter.canReadEntityField(current, 'invoice', 'title'), false);
+  }],
   ['entity_metadata_read_is_independent_from_record_read', () => {
     const metadataOnly = access(permission('meta.entity.read'));
     assert.equal(adapter.canUseEntityOperation(metadataOnly, 'order', 'meta.entity.read'), true);
@@ -678,6 +715,20 @@ const readOnlyCases = [
     const recordsOnly = access(permission('data.record.read'));
     assert.equal(adapter.canUseEntityOperation(recordsOnly, 'order', 'meta.entity.read'), false);
     assert.equal(adapter.canUseEntityOperation(recordsOnly, 'order', 'data.record.read'), true);
+  }],
+  ['entity_metadata_deny_overrides_wildcard', () => {
+    const current = access(
+      permission('meta.*.*', { resource: APP_RESOURCE }),
+      permission('meta.entity.read', { effect: 'deny' }),
+    );
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.entity.read'), false);
+  }],
+  ['field_read_deny_overrides_wildcard', () => {
+    const current = access(
+      permission('meta.*.*', { resource: APP_RESOURCE, fieldAccess: { title: 'readonly' } }),
+      permission('meta.field.read', { effect: 'deny' }),
+    );
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
   }],
   ['invalid_requested_identifiers_fail_closed', () => {
     const current = access(
@@ -698,10 +749,13 @@ const readOnlyCases = [
   ['operation_record_wildcard_allows', () => {
     const current = access(permission('data.record.*', { resource: APP_RESOURCE }));
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.create'), true);
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.delete'), true);
   }],
   ['operation_global_permission_wildcard_allows', () => {
     const current = access(permission('*.*.*', { resource: '*' }));
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+    assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.create'), true);
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.field.read'), true);
   }],
   ['operation_segment_permission_wildcard_allows', () => {
@@ -764,6 +818,15 @@ const readOnlyCases = [
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
     assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
   }],
+  ['record_create_field_access_does_not_grant_meta_read', () => {
+    const current = access(permission('data.record.create', { fieldAccess: { createOnly: ['creatable'], title: ['*'] } }));
+    assert.equal(adapter.canReadEntityField(current, 'order', 'createOnly'), false);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+  }],
+  ['record_update_field_access_does_not_grant_meta_read', () => {
+    const current = access(permission('data.record.update', { fieldAccess: { title: ['editable'] } }));
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+  }],
   ['read_dimension_access_states', () => {
     const current = access(permission('meta.field.read', {
       fieldAccess: { hidden: 'hidden', creatable: 'creatable', editable: 'editable', masked: 'partialMask', full: 'fullMask', readonly: 'readonly' },
@@ -781,6 +844,7 @@ const readOnlyCases = [
       assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.field.read'), true);
       assert.equal(adapter.canReadEntityField(current, 'order', 'title'), Object.keys(fieldAccess).length === 0);
     }
+    assert.equal(adapter.canReadEntityField(access(), 'order', 'title'), false);
   }],
   ['missing_field_access_is_not_normalized_to_an_empty_map', () => {
     const valid = permission('meta.field.read', { fieldAccess: { title: 'readonly' } });
@@ -793,6 +857,17 @@ const readOnlyCases = [
     const otherApp = { permissionKey: 'meta.field.read', resource: 'make://tenant-1/meta/app/OtherApp/entity/order', effect: 'allow' };
     assert.equal(adapter.canReadEntityField(access(valid, otherApp), 'order', 'title'), true);
   }],
+  ['selected_write_row_malformed_poisons_read_snapshot', () => {
+    for (const writeKey of ['data.record.create', 'data.record.update', 'data.record.bulkUpdate', 'data.record.delete']) {
+      const current = adapter.normalizeAccess(basePayload([
+        permission('data.record.read'),
+        permission('meta.field.read', { fieldAccess: { title: 'readonly' } }),
+        { effect: 'allow', fieldAccess: null, permissionKey: writeKey, resource: ENTITY_RESOURCE },
+      ]));
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false, `${writeKey}: malformed selected row must poison snapshot`);
+      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+    }
+  }],
   ['invalid_field_access_fails_closed', () => {
     const current = adapter.normalizeAccess(basePayload([
       permission('data.record.read'),
@@ -800,6 +875,12 @@ const readOnlyCases = [
     ]));
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
     assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+
+    const invalidDeny = adapter.normalizeAccess(basePayload([
+      permission('data.record.read'),
+      { effect: 'deny', fieldAccess: ['hidden'], permissionKey: 'meta.field.read', resource: ENTITY_RESOURCE },
+    ]));
+    assert.equal(adapter.canUseEntityOperation(invalidDeny, 'order', 'data.record.read'), false);
   }],
   ['explicit_null_field_access_fails_closed', () => {
     const current = adapter.normalizeAccess(basePayload([
@@ -820,13 +901,16 @@ const readOnlyCases = [
     }
   }],
   ['principal_multi_value_access_is_operation_specific', () => {
-    for (const values of [['readonly', 'editable'], ['hidden', 'readonly'], ['*', 'hidden']]) {
+    for (const values of [['readonly', 'editable'], ['readonly', 'creatable'], ['hidden', 'readonly', 'creatable', 'editable', 'partialMask', 'fullMask'], ['*', 'hidden']]) {
       for (const states of [values, [...values].reverse()]) {
         const current = access(permission('meta.field.read', { fieldAccess: { title: states } }));
         assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
-        assert.deepEqual(current.permissions[0].fieldAccess.title, states);
+        assert.deepEqual(current.permissions[0].fieldAccess.title, states, 'preserve all members including creatable; no priority reduction');
       }
     }
+    const creatableOnly = access(permission('meta.field.read', { fieldAccess: { title: ['creatable', 'hidden'] } }));
+    assert.equal(adapter.canReadEntityField(creatableOnly, 'order', 'title'), false);
+    assert.deepEqual(creatableOnly.permissions[0].fieldAccess.title, ['creatable', 'hidden']);
   }],
   ['principal_singleton_arrays_preserve_field_permissions', () => {
     for (const state of ['*', 'creatable', 'editable', 'readonly', 'partialMask', 'fullMask', 'hidden']) {
@@ -839,6 +923,17 @@ const readOnlyCases = [
     assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
     assert.equal(adapter.canReadEntityField(current, 'order', 'amount'), true);
     assert.equal(adapter.canReadEntityField(current, 'order', 'secret'), false);
+  }],
+  ['named_field_restriction_overrides_wildcard_across_rows', () => {
+    const rows = [
+      permission('meta.field.read', { fieldAccess: { '*': ['*'] } }),
+      permission('meta.field.read', { fieldAccess: { secret: ['hidden'] } }),
+    ];
+    for (const permissions of [rows, [...rows].reverse()]) {
+      const current = access(...permissions);
+      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+      assert.equal(adapter.canReadEntityField(current, 'order', 'secret'), false);
+    }
   }],
   ['principal_scalar_field_states_are_preserved', () => {
     const current = access(permission('meta.field.read', { fieldAccess: { title: 'readonly' } }));
@@ -926,9 +1021,23 @@ const readOnlyCases = [
       assert.equal(adapter.canReadEntityField(access(...permissions), 'order', 'title'), true);
     }
   }],
+  ['backend_aggregated_field_results_are_consumed', () => {
+    const current = access(
+      permission('meta.field.read', { fieldAccess: { title: 'readonly', amount: 'readonly', secret: 'hidden' } }),
+    );
+    assert.equal(adapter.canReadEntityField(current, 'order', 'title'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'amount'), true);
+    assert.equal(adapter.canReadEntityField(current, 'order', 'secret'), false);
+  }],
 ];
 
-const activeCases = readOnlyMode ? readOnlyCases : cases;
+const existingCaseNames = new Set(cases.map(([name]) => name));
+const activeCases = readOnlyMode
+  ? sharedReadCases
+  : [
+      ...cases,
+      ...sharedReadCases.filter(([name]) => !existingCaseNames.has(name)),
+    ];
 for (const [name, run] of activeCases) {
   try {
     run();
