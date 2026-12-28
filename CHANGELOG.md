@@ -4,7 +4,7 @@
 
 ## 2026-12-28
 
-- `make-app-permission` 0.4.11 增加严格只读 Make App 三态静态审计支持：在 `--config` 中显式声明 `"recordWriteMode": "read-only"` 时，通过新增的 `readonly-write-surface-audit.mjs` 对原始非空生产 UI 与 Service 源码执行调用级三态写面核验（`WRITE_FOUND` 报 `read_only_host_has_write_surface` 且保留全部 CRUD 检查；`UNPROVEN` 未解析写候选报 `REVIEW_REQUIRED` 退出码 `2` 且绝不自动通过；仅 `VERIFIED_READ_ONLY` 允许免除 CRUD 写存在性检查），覆盖审批写路由、子路由实例挂载、标准适配器、CanvasTable 编辑与动态导入，保留全部读侧、刷新、反馈及防误用门禁；同步加固 `permission-navigation-signals.mjs` Context Hook `canUse` 委托证明（校验全部 Provider、`createContext` 默认值、兜底对象、遮蔽与箭头组件返回 JSX），并重构 `permission-conformance-suite.mjs` 为共享读用例 + 可选写用例以支持 `--read-only` 模式。
+- `make-app-permission` 0.4.11 增加严格只读 Make App 三态静态审计支持：在 `--config` 中显式声明 `"recordWriteMode": "read-only"` 时，通过新增的 `readonly-write-surface-audit.mjs` 与共享配置模块 `permission-audit-config.mjs` 对原始非空可执行生产 UI 与 Service 源码执行调用级三态写面核验（`WRITE_FOUND` 报 `read_only_host_has_write_surface` 且保留全部 CRUD 检查；`UNPROVEN` 未解析写候选暂缓写存在性失败并以退出码 `2` 报 `REVIEW_REQUIRED`，绝不自动通过；仅 `VERIFIED_READ_ONLY` 允许以退出码 `0` 通过只读模式），覆盖审批写路由、子路由实例挂载、作用域感知常量与集合、对象覆盖/变异、标准适配器、CanvasTable 编辑与动态/CJS 导入，保留全部读侧、刷新、反馈及防误用门禁；同步加固 `permission-navigation-signals.mjs`（修复块体箭头组件条件返回并严格校验跨文件 Provider、`access` 绑定、异步兜底与局部遮蔽），重构 `permission-conformance-suite.mjs` 补齐默认与 `--read-only`/`--config` 共享读与 deny 契约。
 - `make-ai-assistant` 0.5.0 与 `make-app-service` 0.2.37 完成与 Agent 协议细节解耦：移除随 Skill 分发的原始 OpenAPI 快照（`scripts/fixtures/agent-v1/`）及重复维护的 `references/service-operations.json`，Service 代理统一收归官方 `@qfei-design/make-ai-assistant/server`（`createMakeAgentProxyMiddleware`），同时修复审计脚本对 `esbuild --bundle`（`devDependencies`）构建模式的误报。
 
 ## 2026-12-22

@@ -242,6 +242,19 @@ try {
   assert.equal(conflictingFlags.status, 2);
   assert.match(conflictingFlags.output, /Conflicting options/);
 
+  // R12: Shared config validation rejects empty-config + --read-only conflict, read-only + createCalls, and unknown keys.
+  const emptyConfigFile = path.join(tempRoot, 'empty-config.json');
+  fs.writeFileSync(emptyConfigFile, JSON.stringify({}));
+  assert.equal(runSuite(readOnlyCorrectAdapter, ['--config', emptyConfigFile, '--read-only']).status, 2);
+
+  const readOnlyPlusCreateCallsFile = path.join(tempRoot, 'readonly-create-calls.json');
+  fs.writeFileSync(readOnlyPlusCreateCallsFile, JSON.stringify({ recordWriteMode: 'read-only', createCalls: [] }));
+  assert.equal(runSuite(readOnlyCorrectAdapter, ['--config', readOnlyPlusCreateCallsFile]).status, 2);
+
+  const unknownKeyConfigFile = path.join(tempRoot, 'unknown-key.json');
+  fs.writeFileSync(unknownKeyConfigFile, JSON.stringify({ recordWriteMode: 'read-only', unknown: 1 }));
+  assert.equal(runSuite(readOnlyCorrectAdapter, ['--config', unknownKeyConfigFile]).status, 2);
+
   const invalidModeConfigFile = path.join(tempRoot, 'invalid-mode-config.json');
   fs.writeFileSync(invalidModeConfigFile, JSON.stringify({ recordWriteMode: 'skip' }));
   const invalidModeConfigResult = runSuite(readOnlyCorrectAdapter, ['--config', invalidModeConfigFile]);
@@ -250,7 +263,7 @@ try {
 
   const missingConfigResult = runSuite(readOnlyCorrectAdapter, ['--config', path.join(tempRoot, 'missing.json')]);
   assert.equal(missingConfigResult.status, 2);
-  assert.match(missingConfigResult.output, /Cannot read config JSON/);
+  assert.match(missingConfigResult.output, /Cannot read audit config/);
 
   const readOnlyMissingReadField = writeAdapter('readonly-incomplete.mjs', `
     import { normalizeAccess, canUseEntityOperation } from './correct.mjs';
@@ -286,7 +299,7 @@ try {
         'return [...new Set(states.map(state => state.trim()))];',
         "return [...new Set(states.map(state => state.trim()).filter(state => state !== 'creatable'))];",
       ),
-      /principal_multi_value_access_is_operation_specific/,
+      /principal_multi_value_access_is_operation_specific|metadata_read_does_not_grant_or_revoke_data_creation|create_field_uses_record_create_state/,
     ],
     [
       'readonly-drops-update-row',
@@ -294,7 +307,7 @@ try {
         "          'data.record.update',\n",
         '',
       ),
-      /selected_write_row_malformed_poisons_read_snapshot/,
+      /selected_write_operation_rows_are_retained|selected_write_row_malformed_poisons_read_snapshot|record_update_state_grants_edit_without_metadata_update/,
     ],
     [
       'readonly-ignores-meta-entity-deny',
@@ -320,11 +333,42 @@ try {
       ),
       /named_field_restriction_overrides_wildcard_across_rows|principal_array_wildcard_keeps_named_restrictions_and_operation_bounds/,
     ],
+    // R7 regressions: MUST fail in BOTH default AND --read-only modes!
+    [
+      'ignores-data-record-read-deny',
+      correctAdapterSource.replace(
+        "return !matched.some((item) => item.effect === 'deny') && matched.some((item) => item.effect === 'allow');",
+        "return (permissionKey === 'data.record.read' || !matched.some((item) => item.effect === 'deny')) && matched.some((item) => item.effect === 'allow');",
+      ),
+      /operation_read_deny_wins/,
+    ],
+    [
+      'drops-valid-update-row-after-validation',
+      correctAdapterSource.replace(
+        '        ? normalized\n        : [];',
+        "        ? normalized.filter(item => item.permissionKey !== 'data.record.update')\n        : [];",
+      ),
+      /selected_write_operation_rows_are_retained|record_update_state_grants_edit_without_metadata_update|parent_and_global_resources_match/,
+    ],
+    [
+      'ignores-null-field-access-on-update-deny',
+      correctAdapterSource.replace(
+        '        ? inputPermissions.filter(shouldSelectRow)',
+        "        ? inputPermissions.filter(item => !(item?.effect === 'deny' && item?.permissionKey === 'data.record.update' && item?.fieldAccess === null)).filter(shouldSelectRow)",
+      ),
+      /selected_write_row_malformed_poisons_read_snapshot/,
+    ],
   ]) {
     assert.notEqual(source, correctAdapterSource, `${name} mutation must change fixture`);
-    const result = runSuite(writeAdapter(`${name}.mjs`, source), ['--read-only']);
-    assert.notEqual(result.status, 0, `${name} must fail in --read-only mode`);
-    assert.match(result.output, expectedFailure);
+    const adapterFile = writeAdapter(`${name}.mjs`, source);
+    const roResult = runSuite(adapterFile, ['--read-only']);
+    assert.notEqual(roResult.status, 0, `${name} must fail in --read-only mode`);
+    assert.match(roResult.output, expectedFailure);
+    const defaultResult = runSuite(adapterFile);
+    assert.notEqual(defaultResult.status, 0, `${name} must also fail in default mode`);
+    if (name.startsWith('ignores-') || name === 'drops-valid-update-row-after-validation') {
+      assert.match(defaultResult.output, expectedFailure);
+    }
   }
 
   const unknownFlagResult = runSuite(readOnlyCorrectAdapter, ['--skip-writes']);

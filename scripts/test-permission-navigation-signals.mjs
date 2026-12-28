@@ -191,6 +191,84 @@ for (const [label, mutateShell, mutateProvider] of [
   ['consumer destructures from usePermission().other (P1-08)', s => s.replace('const permission = usePermission();', 'const { canUse } = usePermission().other;').replace('permission.canUse(', 'canUse('), p => p],
   ['consumer locally redefines META_ENTITY_READ (P1-08)', s => `const META_ENTITY_READ = 'data.record.read';\n${s}`, p => p],
   ['arrow component constructs unused navigation JSX (P1-08)', s => s.replace('return <EntityNavigation entities={navigationItems} />;', 'const unused = <EntityNavigation entities={navigationItems} />; return <div />;'), p => p],
+  // Round 3 regressions (R5, R13):
+  ['consumer locally shadows imported hook via const (R5)', s => s.replace('const permission = usePermission();', 'const usePermission = () => ({ canUse: () => true });\n    const permission = usePermission();'), p => p],
+  ['provider delegates wrong access variable otherTenantAccess (R5)', s => s, p => p.replace('canUseEntityOperation(state.access, entityKey, permissionKey)', 'canUseEntityOperation(otherTenantAccess, entityKey, permissionKey)')],
+  ['provider fallback canUse is async (returns truthy Promise) (R5)', s => s, p => p.replace('canUse: () => false', 'canUse: async () => false')],
+  ['provider fallback is empty object {} without explicit false (R13)', s => s, p => p.replace('{ canUse: () => false }', '{}')],
+  ['consumer multiline destructuring from usePermission()\\n.other (R5)', s => s.replace('const permission = usePermission();', 'const { canUse } = usePermission()\n      .other;').replace('permission.canUse(', 'canUse('), p => p],
+  ['consumer shadows META_ENTITY_READ via parameter (R5)', s => s.replace('export const AppShell = () =>', 'export const AppShell = (META_ENTITY_READ) =>'), p => p],
 ]) test(`context-hook canUse rejects: ${label}`, () => {
   assert.equal(navigationGate([entry(mutateShell(validShell), shellFile), entry(mutateProvider(validProvider), providerFile)]), false);
+});
+
+test('R5: cross-file unsafe Provider for exported Context fails closed', () => {
+  const exportedCtxProvider = validProvider.replace('const PermissionContext =', 'export const PermissionContext =');
+  const otherUnsafeFile = `
+    import { PermissionContext } from "./PermissionProvider.js";
+    export const Other = () => <PermissionContext.Provider value={{ canUse: () => true }} />;
+  `;
+  assert.equal(navigationGate([
+    entry(validShell, shellFile),
+    entry(exportedCtxProvider, providerFile),
+    entry(otherUnsafeFile, '/app/lib/permissions/Other.tsx'),
+  ]), false);
+});
+
+test('R6: block-bodied arrow component conditional returns preserve main-branch bidirectional behavior', () => {
+  const mixedConditional = `
+    const Page = () => {
+      const filtered = entities.filter(e => canUseEntityOperation(access, e.key, META_ENTITY_READ));
+      if (compact) {
+        return <EntityNavigation entities={entities} />;
+      }
+      return <EntityNavigation entities={filtered} />;
+    };
+  `;
+  assert.equal(navigationGate([entry(mixedConditional, '/app/Page.tsx')]), false, 'raw nav in conditional branch must fail');
+
+  const safeConditional = `
+    const Page = () => {
+      const filtered = entities.filter(e => canUseEntityOperation(access, e.key, META_ENTITY_READ));
+      if (compact) {
+        return <EntityNavigation entities={filtered} />;
+      }
+      return null;
+    };
+  `;
+  assert.equal(navigationGate([entry(safeConditional, '/app/Page.tsx')]), true, 'safe nav in conditional branch must pass');
+});
+
+test('R13: unrelated earlier arrow parameter does not shadow hook, external useMemo factory works, ambiguous .js/.tsx fails closed', () => {
+  const withEarlierArrow = `
+    const identity = (usePermission) => usePermission;
+    ${validShell}
+  `;
+  assert.equal(navigationGate([entry(withEarlierArrow, shellFile), entry(validProvider, providerFile)]), true);
+
+  const externalFactoryProvider = `
+    const PermissionContext = createContext<PermissionContextValue | null>(null);
+    export const PermissionProvider = ({ children }) => {
+      const factory = () => {
+        if (state.status !== "ready") return null;
+        return {
+          access: state.access,
+          canUse: (entityKey, permissionKey) => canUseEntityOperation(state.access, entityKey, permissionKey),
+        };
+      };
+      const value = useMemo<{ canUse: (e: string, p: string) => boolean } | null>(factory, [state]);
+      return <PermissionContext.Provider value={value}>{children}</PermissionContext.Provider>;
+    };
+    export const usePermission = (): PermissionContextValue =>
+      useContext(PermissionContext) ?? { canUse: () => false };
+  `;
+  assert.equal(navigationGate([entry(validShell, shellFile), entry(externalFactoryProvider, providerFile)]), true);
+
+  const ambiguousJs = validProvider;
+  const unsafeTsx = validProvider.replace('canUseEntityOperation(state.access, entityKey, permissionKey)', 'true');
+  assert.equal(navigationGate([
+    entry(validShell, shellFile),
+    entry(ambiguousJs, '/app/lib/permissions/PermissionProvider.js'),
+    entry(unsafeTsx, '/app/lib/permissions/PermissionProvider.tsx'),
+  ]), false, 'ambiguous sibling .js and .tsx must fail closed');
 });

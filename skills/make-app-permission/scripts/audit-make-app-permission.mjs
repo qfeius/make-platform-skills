@@ -10,7 +10,8 @@ import { auditCreatePayloads, defaultCreateCalls } from './create-payload-signal
 import { auditScopedRouteFeedback } from './scoped-route-feedback-audit.mjs';
 import { auditAdministratorFeedback } from './administrator-feedback-audit.mjs';
 import { runAdministratorFeedbackConformance } from './administrator-feedback-conformance-suite.mjs';
-import { auditReadOnlyWriteSurface } from './readonly-write-surface-audit.mjs';
+import { auditReadOnlyWriteSurface, maskTypeDeclarations } from './readonly-write-surface-audit.mjs';
+import { parsePermissionAuditConfig } from './permission-audit-config.mjs';
 
 const USAGE = `Usage:
   node "<skill-dir>/scripts/audit-make-app-permission.mjs" "<project-root>" [--config <json-file>] [--feedback-adapter <host-module>]
@@ -40,13 +41,13 @@ if (positional.length > 1) failUsage('Expected one project root');
 const root = path.resolve(positional[0] || process.cwd());
 if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) failUsage(`Project root does not exist or is not a directory: ${root}`);
 const config = readConfig(configFile);
+const readErrors = [];
 const uiFiles = sourceRoots(config.uiRoots, ['apps/ui/src', 'apps/ui', 'ui/src', 'src']).flatMap(collectSourceFiles);
 const sharedUiRuntimeFiles = config.sharedRoots
   ? sourceRoots(config.sharedRoots, []).flatMap(collectSourceFiles)
   : collectExistingSourceFiles(['apps/packages/permission-runtime/src', 'packages/permission-runtime/src']);
 const uiRuntimeFiles = [...new Set([...uiFiles, ...sharedUiRuntimeFiles])].filter(isRuntimeSourceFile);
 const serviceFiles = sourceRoots(config.serviceRoots, ['apps/service/src', 'apps/service', 'service/src', 'server/src']).flatMap(collectSourceFiles).filter(isRuntimeSourceFile);
-const readErrors = [];
 const rawUiSources = uiRuntimeFiles.map(file => readFile(file));
 const rawServiceSources = serviceFiles.map(file => readFile(file));
 const uiRuntimeText = rawUiSources.map(normalizeSymbols).join('\n');
@@ -76,8 +77,27 @@ warnings.push(...auditScopedRouteFeedback(uiRuntimeFiles.map((file, index) => ({
 printResult();
 process.exit(failures.length > 0 ? 1 : reviews.length > 0 ? 2 : 0);
 
+function isExecutableCodeFile(file) {
+  return /\.(?:[cm]?[jt]s|[jt]sx|vue|svelte)$/i.test(file);
+}
+
+function stripNonRuntimeTypeAndEmptyModuleSyntax(source, file) {
+  let code = maskTypeDeclarations(stripComments(source ?? ''), file);
+  // Strip type-only import/export statements and empty module markers (`export {};`)
+  code = code
+    .replace(/\bimport\s+type\s+[\s\S]*?from\s*(['"])[^'"]+\1\s*;?/g, ' ')
+    .replace(/\bimport\s*\{(?:\s*type\s+[^,}]+,?)+\s*\}\s*from\s*(['"])[^'"]+\1\s*;?/g, ' ')
+    .replace(/\bexport\s+type\s*\{[^}]*\}(?:\s*from\s*(['"])[^'"]+\1)?\s*;?/g, ' ')
+    .replace(/\bexport\s*\{\s*\}\s*;?/g, ' ')
+    .replace(/['"]use strict['"]\s*;?/g, ' ')
+    .replace(/[;\s]+/g, '');
+  return code;
+}
+
 function hasExecutableSource(files, sources) {
-  return files.some((file, index) => stripComments(sources[index] ?? '').trim().length > 0);
+  return files.some((file, index) =>
+    isExecutableCodeFile(file)
+    && stripNonRuntimeTypeAndEmptyModuleSyntax(sources[index] ?? '', file).length > 0);
 }
 
 function checkReadOnlyWriteSurface() {
@@ -305,10 +325,10 @@ function checkUiContract() {
   }
   const createFieldHelperSources = uiSources.flatMap(source => extractNamedFunctionSources(source, 'canCreateEntityField'));
   if ((!waiveWriteExistence || createFieldHelperSources.length > 0)
-    && (createFieldHelperSources.length === 0 || !createFieldHelperSources.every(fn => /(?:DATA_RECORD_CREATE|data\.record\.create)/.test(stripComments(fn))))) {
+    && (createFieldHelperSources.length === 0 || !createFieldHelperSources.every(fn => hasNonDiagnosticPermissionKey(fn, /^(?:DATA_RECORD_CREATE|(['"`])data\.record\.create\1)$/)))) {
     failures.push('create_field_permission_key_missing: create-field permission must use data.record.create');
   }
-  if (createFieldHelperSources.some(fn => /(?:META_FIELD_(?:CREATE|UPDATE)|meta\.field\.(?:create|update))/.test(stripComments(fn)))) {
+  if (createFieldHelperSources.some(fn => hasNonDiagnosticPermissionKey(fn, /^(?:META_FIELD_(?:CREATE|UPDATE)|(['"`])meta\.field\.(?:create|update)\1)$/))) {
     failures.push('create_field_permission_uses_wrong_field_dimension: metadata field operations do not grant record creation');
   }
   if (!waiveWriteExistence && !/createFields/.test(uiRuntimeText)) {
@@ -405,7 +425,41 @@ function checkUiContract() {
   }
 }
 
-// Inspect actual call arguments; guidance comments and diagnostic text are not grants.
+// Inspect actual non-diagnostic calls and comparisons; comments, console/logger logs,
+// and built-in error messages cannot satisfy or trigger permission-key rules.
+function stripDiagnosticCalls(source) {
+  const executable = stripComments(source);
+  const chars = executable.split('');
+  for (const call of calls(executable, identifier + '(?:\\.' + identifier + ')*')) {
+    if (/^(?:console|logger|log)\.(?:trace|debug|info|warn|error|log)$/.test(call.name)
+      || /^(?:Error|TypeError|RangeError|SyntaxError|ReferenceError)$/.test(call.name)) {
+      for (let i = call.index; i < call.end; i++) {
+        if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+      }
+    }
+  }
+  return chars.join('');
+}
+
+function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
+  const cleaned = stripDiagnosticCalls(source);
+  const code = maskJavaScriptNonCode(cleaned);
+  // 1. Direct call arguments (e.g. `canUseField(access, entity, field, DATA_RECORD_CREATE)`)
+  if (calls(cleaned, identifier + '(?:\\.' + identifier + ')*').some(call =>
+    !isDiagnosticCallArgument(code.slice(0, call.index))
+    && call.args.some(argument => keyTokenRegex.test(unwrap(argument))))) {
+    return true;
+  }
+  // 2. Non-diagnostic code expressions (e.g. `row.permissionKey === 'data.record.create'` or `const k = DATA_RECORD_CREATE`)
+  const tokenRe = /\b(?:DATA_RECORD_CREATE|META_FIELD_CREATE|META_FIELD_UPDATE)\b|(['"`])(?:data\.record\.create|meta\.field\.(?:create|update))\1/g;
+  for (const match of cleaned.matchAll(tokenRe)) {
+    if (keyTokenRegex.test(match[0]) && !isDiagnosticCallArgument(code.slice(0, match.index))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasMetadataUpdateCall(source) {
   const executable = stripComments(source);
   const code = maskJavaScriptNonCode(executable);
@@ -704,12 +758,17 @@ function extractNamedFunctionSources(text, functionName) {
   const code = maskJavaScriptNonCode(text);
 
   for (const match of code.matchAll(declaration)) {
-    const start = match.index ?? 0;
-    const prefix = code.slice(Math.max(0, start - 20), start);
+    const matchStart = match.index ?? 0;
+    const nameIndex = code.indexOf(functionName, matchStart);
+    if (nameIndex < 0) continue;
+    const prefix = code.slice(Math.max(0, nameIndex - 20), nameIndex);
     // Avoid matching call expressions like `return canCreateEntityField(...)`
     if (/(?:return|await|new|\.)\s*$/.test(prefix)) continue;
-    const arrowIndex = code.indexOf('=>', start);
-    const braceIndex = code.indexOf('{', start);
+
+    // Start body search AFTER the function/method name so an enclosing object's `{` is never mistaken for the method body.
+    const afterName = nameIndex + functionName.length;
+    const arrowIndex = code.indexOf('=>', afterName);
+    const braceIndex = code.indexOf('{', afterName);
     const isArrow = arrowIndex >= 0 && (braceIndex < 0 || arrowIndex < braceIndex);
 
     if (isArrow) {
@@ -720,16 +779,16 @@ function extractNamedFunctionSources(text, functionName) {
         : expressionStart + firstCharacterIndex;
       if (code[bodyStart] === '{') {
         const bodyEnd = findMatchingBraceEnd(code, bodyStart);
-        sources.push(text.slice(start, bodyEnd));
+        sources.push(text.slice(nameIndex, bodyEnd));
       } else {
         const end = findArrowExpressionEnd(code, bodyStart);
-        sources.push(text.slice(start, end));
+        sources.push(text.slice(nameIndex, end));
       }
       continue;
     }
 
     if (braceIndex >= 0) {
-      sources.push(text.slice(start, findMatchingBraceEnd(code, braceIndex)));
+      sources.push(text.slice(nameIndex, findMatchingBraceEnd(code, braceIndex)));
     }
   }
 
@@ -1069,12 +1128,20 @@ function collectSourceFiles(start) {
     let stat;
     try {
       stat = fs.statSync(current);
-    } catch {
+    } catch (error) {
+      readErrors.push(`${path.relative(root, current)}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
     if (stat.isDirectory()) {
       if (shouldSkipDir(path.basename(current))) continue;
-      for (const child of fs.readdirSync(current)) {
+      let children;
+      try {
+        children = fs.readdirSync(current);
+      } catch (error) {
+        readErrors.push(`${path.relative(root, current)}: ${error instanceof Error ? error.message : String(error)}`);
+        continue;
+      }
+      for (const child of children) {
         stack.push(path.join(current, child));
       }
       continue;
@@ -1141,40 +1208,11 @@ function printResult() {
 
 function readConfig(file) {
   if (!file) return {};
-  let value;
-  try { value = JSON.parse(fs.readFileSync(path.resolve(root, file), 'utf8')); }
-  catch (error) { failUsage(`Cannot read audit config: ${error.message}`); }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) failUsage('Audit config must be an object');
-  for (const key of Object.keys(value)) if (!['uiRoots', 'serviceRoots', 'sharedRoots', 'symbols', 'createCalls', 'recordWriteMode'].includes(key)) failUsage(`Unknown audit config key: ${key}`);
-  if ('recordWriteMode' in value && value.recordWriteMode !== 'read-write' && value.recordWriteMode !== 'read-only') {
-    failUsage('Invalid recordWriteMode: expected "read-write" or "read-only"');
+  try {
+    return parsePermissionAuditConfig(file, root);
+  } catch (error) {
+    failUsage(error instanceof Error ? error.message : String(error));
   }
-  if (value.recordWriteMode === 'read-only' && value.createCalls !== undefined) {
-    failUsage('Invalid audit config: recordWriteMode "read-only" cannot be combined with createCalls');
-  }
-  for (const key of ['uiRoots', 'serviceRoots', 'sharedRoots']) {
-    if (key in value && (!Array.isArray(value[key]) || !value[key].length || value[key].some(v => typeof v !== 'string' || !v.trim()))) failUsage(`${key} must be a nonempty directory array`);
-  }
-  const roles = ['PermissionProvider', 'refreshPermissions', 'canUseEntityOperation', 'canCreateEntityField', 'canReadEntityField', 'canUpdateEntityField'];
-  if (value.symbols !== undefined) {
-    if (!value.symbols || Array.isArray(value.symbols) || typeof value.symbols !== 'object') failUsage('symbols must be an object');
-    for (const [role, name] of Object.entries(value.symbols)) {
-      if (!roles.includes(role) || typeof name !== 'string' || !/^[A-Za-z_$][\w$]*$/.test(name)) failUsage(`Invalid audit symbol: ${role}`);
-    }
-    if (new Set(Object.values(value.symbols)).size !== Object.values(value.symbols).length) failUsage('Audit symbols must be distinct');
-  }
-  if (value.createCalls !== undefined) {
-    if (!Array.isArray(value.createCalls) || !value.createCalls.length) failUsage('Invalid createCalls: expected a nonempty array');
-    for (const call of value.createCalls) {
-      if (!call || typeof call !== 'object' || Array.isArray(call)
-        || Object.keys(call).some(key=>!['name','argument','property'].includes(key))
-        || typeof call.name !== 'string' || !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(call.name)
-        || !Number.isInteger(call.argument) || call.argument < 0 || call.argument > 32
-        || (call.property !== undefined && (typeof call.property !== 'string' || !/^[A-Za-z_$][\w$]*$/.test(call.property)))) failUsage('Invalid createCalls: use name, zero-based argument, and optional property');
-    }
-    if (new Set(value.createCalls.map(call=>call.name)).size !== value.createCalls.length) failUsage('Invalid createCalls: names must be distinct');
-  }
-  return value;
 }
 
 function sourceRoots(configured, defaults) {

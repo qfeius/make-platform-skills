@@ -1761,12 +1761,36 @@ try {
     ['readonly-broken-legacy-create-helper', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(access, entityKey, fieldKey) { return evaluateField(access, entityKey, fieldKey, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
     ['readonly-broken-object-method-helpers', { permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField(a, e, f) { return evaluateField(a, e, f, META_FIELD_READ); }, canUpdateEntityField(a, e, f) { return evaluateField(a, e, f, 'meta.field.update'); } };` }, /business_field_edit_uses_metadata_update/],
     ['readonly-commented-create-key', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(a, e, f) { /* DATA_RECORD_CREATE */ return evaluateField(a, e, f, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
+    ['readonly-console-logged-create-key-R11', { permissionModel: `${readOnlyFiles.permissionModel}\nexport function canCreateEntityField(a, e, f) { console.log('data.record.create'); return evaluateField(a, e, f, META_FIELD_READ); }` }, /create_field_permission_key_missing/],
+    ['readonly-sibling-method-cannot-supply-create-key-R11', { permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField(a, e, f) { return evaluateField(a, e, f, META_FIELD_READ); }, other() { return DATA_RECORD_CREATE; } };` }, /create_field_permission_key_missing/],
     ['readonly-create-fields-fallback', { service: `${readOnlyFiles.service}\nconst schema = { createFields: entity.createFields ?? fields };` }, /create_fields_fallback_to_visible_fields/],
     ['readonly-stringified-field-access', { permissionModel: readOnlyFiles.permissionModel.replace('normalizeFieldAccessStates(fieldAccess[fieldKey])', '[String(fieldAccess[fieldKey])]') }, /field_access_state_stringified/],
   ]) {
     const fixture = createFixture(name, { ...readOnlyFiles, ...overrides });
     write(path.join(fixture, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
     assert.match(runAudit(fixture, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), expectedFailure, name);
+  }
+
+  // R11 positive check: sibling method with META_FIELD_UPDATE does NOT falsely fail valid canCreateEntityField.
+  const validObjectHelpersRoot = createFixture('readonly-valid-object-helpers-R11', {
+    ...readOnlyFiles,
+    permissionModel: `${readOnlyFiles.permissionModel}\nexport const helpers = { canCreateEntityField(a, e, f) { return evaluateField(a, e, f, DATA_RECORD_CREATE); }, schema() { return META_FIELD_UPDATE; } };`,
+  });
+  write(path.join(validObjectHelpersRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+  assert.match(runAudit(validObjectHelpersRoot, { args: ['--config', 'readonly-audit.json'] }), /status: PASS/);
+
+  // R8: UI root containing ONLY type declarations, empty `export {};`, or JSON cannot obtain read-only qualification.
+  for (const [label, filePath, content] of [
+    ['type-only-ui', 'apps/ui/src/typings.ts', 'export type A = string;\n'],
+    ['empty-export-ui', 'apps/ui/src/index.js', 'export {};\n'],
+    ['json-only-ui', 'apps/ui/src/data.json', '{}\n'],
+  ]) {
+    const fakeUiRoot = path.join(tempRoot, `readonly-${label}`);
+    write(path.join(fakeUiRoot, filePath), content);
+    write(path.join(fakeUiRoot, 'apps/packages/permission-runtime/src/app.tsx'), `${readOnlyFiles.app}\n${readOnlyFiles.permissionModel}\n${readOnlyFiles.router}\n${readOnlyFiles.page}\n${readOnlyFiles.api}`);
+    write(path.join(fakeUiRoot, 'apps/service/src/server.ts'), readOnlyFiles.service);
+    write(path.join(fakeUiRoot, 'readonly-audit.json'), JSON.stringify({ recordWriteMode: 'read-only' }));
+    assert.match(runAudit(fakeUiRoot, { args: ['--config', 'readonly-audit.json'], expectFailure: true }), /no_ui_source/);
   }
 
   // Proven context-hook canUse delegation in navigation passes when provider delegates to canUseEntityOperation.

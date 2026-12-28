@@ -178,11 +178,15 @@ export function skipTypeArguments(source, mask, start) {
 
 export function parseCall(source) {
   const value = unwrap(source);
-  const match = value.match(new RegExp(`^(${identifier}(?:\\.${identifier})*)`));
+  const match = value.match(new RegExp(`^(${identifier}(?:\\??\\.${identifier})*)`));
   if (!match) return null;
   const mask = codeMask(value);
   let open = match[0].length;
   while (open < value.length && /\s/.test(value[open])) open++;
+  if (mask[open] === '?' && mask[open + 1] === '.') {
+    open += 2;
+    while (open < value.length && /\s/.test(value[open])) open++;
+  }
   if (mask[open] === '<') {
     const afterGeneric = skipTypeArguments(value, mask, open);
     if (afterGeneric < 0) return null;
@@ -190,7 +194,7 @@ export function parseCall(source) {
     while (open < value.length && /\s/.test(value[open])) open++;
   }
   if (value[open] !== '(' || closingIndex(value, open) !== value.length - 1) return null;
-  return { name: match[1], args: splitTopLevel(value.slice(open + 1, -1), ',') };
+  return { name: match[1].replace(/\?\./g, '.'), args: splitTopLevel(value.slice(open + 1, -1), ',') };
 }
 
 // Offsets are preserved when masking literals, so matches cannot come from
@@ -201,9 +205,13 @@ export function codeMask(source) {
 
 export function calls(source, namePattern) {
   const mask = codeMask(source);
-  return [...mask.matchAll(new RegExp(`\\b(${namePattern})(?=\\s*[<(])`, 'g'))].flatMap(match => {
+  return [...mask.matchAll(new RegExp(`\\b(${namePattern})(?=\\s*(?:\\?\\.)?\\s*[<(])`, 'g'))].flatMap(match => {
     let open = match.index + match[0].length;
     while (open < mask.length && /\s/.test(mask[open])) open++;
+    if (mask[open] === '?' && mask[open + 1] === '.') {
+      open += 2;
+      while (open < mask.length && /\s/.test(mask[open])) open++;
+    }
     if (mask[open] === '<') {
       const afterGeneric = skipTypeArguments(source, mask, open);
       if (afterGeneric < 0) return [];
@@ -213,11 +221,11 @@ export function calls(source, namePattern) {
     if (mask[open] !== '(') return [];
     const end = closingIndex(source, open);
     if (end < 0) return [];
-    return [{ name: match[1], index: match.index, end: end + 1, args: splitTopLevel(source.slice(open + 1, end), ',') }];
+    return [{ name: match[1].replace(/\?\./g, '.'), index: match.index, end: end + 1, args: splitTopLevel(source.slice(open + 1, end), ',') }];
   });
 }
 
-function expressionEnd(source, mask, start) {
+export function expressionEnd(source, mask, start) {
   let parenDepth = 0;
   let bracketDepth = 0;
   let braceDepth = 0;

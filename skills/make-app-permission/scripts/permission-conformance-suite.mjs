@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // make-app-permission contract version: 0.4.11
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parsePermissionAuditConfig } from './permission-audit-config.mjs';
 
-const USAGE = 'Usage: node permission-conformance-suite.mjs <adapter-module> [--config <json-file>] [--read-only]';
+const USAGE = 'Usage: node permission-conformance-suite.mjs <adapter-module> [--config <json-file>] [--project-root <dir>] [--read-only]';
 const failUsage = (message) => {
   console.error(message);
   console.error(USAGE);
@@ -15,6 +15,7 @@ const failUsage = (message) => {
 const cliArgs = process.argv.slice(2);
 let adapterPath;
 let configFile;
+let projectRoot;
 let readOnlyFlag = false;
 for (let i = 0; i < cliArgs.length; i++) {
   const arg = cliArgs[i];
@@ -23,6 +24,9 @@ for (let i = 0; i < cliArgs.length; i++) {
   } else if (arg === '--config') {
     if (!cliArgs[i + 1] || configFile) failUsage('--config requires one JSON file');
     configFile = cliArgs[++i];
+  } else if (arg === '--project-root') {
+    if (!cliArgs[i + 1] || projectRoot) failUsage('--project-root requires one directory');
+    projectRoot = cliArgs[++i];
   } else if (arg.startsWith('-')) {
     failUsage(`Unknown option: ${arg}`);
   } else if (!adapterPath) {
@@ -34,31 +38,20 @@ for (let i = 0; i < cliArgs.length; i++) {
 
 if (!adapterPath) failUsage('Missing adapter module path');
 
-let configRecordWriteMode;
+let parsedConfig = {};
 if (configFile) {
-  const resolvedConfig = path.resolve(configFile);
-  let parsed;
   try {
-    parsed = JSON.parse(fs.readFileSync(resolvedConfig, 'utf8'));
+    parsedConfig = parsePermissionAuditConfig(configFile, projectRoot ? path.resolve(projectRoot) : process.cwd());
   } catch (error) {
-    failUsage(`Cannot read config JSON ${resolvedConfig}: ${error instanceof Error ? error.message : error}`);
+    failUsage(error instanceof Error ? error.message : String(error));
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    failUsage(`Config must be a JSON object: ${resolvedConfig}`);
-  }
-  if (parsed.recordWriteMode !== undefined) {
-    if (parsed.recordWriteMode !== 'read-write' && parsed.recordWriteMode !== 'read-only') {
-      failUsage('Config "recordWriteMode" must be "read-write" or "read-only"');
-    }
-    configRecordWriteMode = parsed.recordWriteMode;
+  const effectiveConfigMode = parsedConfig.recordWriteMode ?? 'read-write';
+  if (readOnlyFlag && effectiveConfigMode !== 'read-only') {
+    failUsage('Conflicting options: --read-only cannot be combined with a config whose effective recordWriteMode is "read-write"');
   }
 }
 
-if (readOnlyFlag && configRecordWriteMode === 'read-write') {
-  failUsage('Conflicting options: --read-only cannot be combined with config "recordWriteMode": "read-write"');
-}
-
-const readOnlyMode = readOnlyFlag || configRecordWriteMode === 'read-only';
+const readOnlyMode = configFile ? (parsedConfig.recordWriteMode ?? 'read-write') === 'read-only' : readOnlyFlag;
 
 let adapter;
 try {
@@ -764,7 +757,7 @@ const sharedReadCases = [
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'meta.record.read'), false);
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.update'), false);
   }],
-  ['operation_deny_wins', () => {
+  ['operation_read_deny_wins', () => {
     const current = access(
       permission('data.record.*', { resource: APP_RESOURCE }),
       permission('data.record.read', { effect: 'deny' }),
@@ -857,15 +850,29 @@ const sharedReadCases = [
     const otherApp = { permissionKey: 'meta.field.read', resource: 'make://tenant-1/meta/app/OtherApp/entity/order', effect: 'allow' };
     assert.equal(adapter.canReadEntityField(access(valid, otherApp), 'order', 'title'), true);
   }],
+  ['selected_write_operation_rows_are_retained', () => {
+    for (const writeKey of ['data.record.create', 'data.record.update', 'data.record.bulkUpdate', 'data.record.delete']) {
+      const current = access(
+        permission('data.record.read'),
+        permission(writeKey, { fieldAccess: { title: ['editable'] } }),
+      );
+      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), true);
+      assert.equal(adapter.canUseEntityOperation(current, 'order', writeKey), true, `${writeKey}: valid write row must not be dropped during normalization`);
+    }
+  }],
   ['selected_write_row_malformed_poisons_read_snapshot', () => {
     for (const writeKey of ['data.record.create', 'data.record.update', 'data.record.bulkUpdate', 'data.record.delete']) {
-      const current = adapter.normalizeAccess(basePayload([
-        permission('data.record.read'),
-        permission('meta.field.read', { fieldAccess: { title: 'readonly' } }),
-        { effect: 'allow', fieldAccess: null, permissionKey: writeKey, resource: ENTITY_RESOURCE },
-      ]));
-      assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false, `${writeKey}: malformed selected row must poison snapshot`);
-      assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+      for (const effect of ['allow', 'deny']) {
+        for (const fieldAccess of [null, ['editable']]) {
+          const current = adapter.normalizeAccess(basePayload([
+            permission('data.record.read'),
+            permission('meta.field.read', { fieldAccess: { title: 'readonly' } }),
+            { effect, fieldAccess, permissionKey: writeKey, resource: ENTITY_RESOURCE },
+          ]));
+          assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false, `${writeKey}/${effect}: malformed selected row must poison snapshot`);
+          assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
+        }
+      }
     }
   }],
   ['invalid_field_access_fails_closed', () => {
@@ -875,12 +882,14 @@ const sharedReadCases = [
     ]));
     assert.equal(adapter.canUseEntityOperation(current, 'order', 'data.record.read'), false);
     assert.equal(adapter.canReadEntityField(current, 'order', 'title'), false);
-
+  }],
+  ['invalid_field_access_deny_row_fails_closed', () => {
     const invalidDeny = adapter.normalizeAccess(basePayload([
       permission('data.record.read'),
       { effect: 'deny', fieldAccess: ['hidden'], permissionKey: 'meta.field.read', resource: ENTITY_RESOURCE },
     ]));
     assert.equal(adapter.canUseEntityOperation(invalidDeny, 'order', 'data.record.read'), false);
+    assert.equal(adapter.canReadEntityField(invalidDeny, 'order', 'title'), false);
   }],
   ['explicit_null_field_access_fails_closed', () => {
     const current = adapter.normalizeAccess(basePayload([

@@ -7,6 +7,7 @@ import {
   codeMask,
   declarations,
   escapePattern as esc,
+  expressionEnd,
   identifier as id,
   parseCall,
   requiresGate,
@@ -19,6 +20,7 @@ import {
 const collectionProps = new Set(['objects', 'entities', 'items', 'menuItems', 'navigationItems']);
 const isNavigation = name => /Navigation|Sidebar|SideBar|Menu/.test(name);
 const isIdentifier = value => new RegExp(`^${id}$`).test(value);
+const isMemberOrIdentifier = value => new RegExp(`^${id}(?:\\.${id})*$`).test(value);
 const scopeAt = (mask, at) => {
   const scope = [];
   for (let i = 0; i < at; i++) {
@@ -53,6 +55,76 @@ function tags(source, mask) {
     }
     return [{ name: match[1], index: match.index, props, uncertain }];
   });
+}
+
+function extractBindingNames(paramListText) {
+  const names = new Set();
+  for (const raw of splitTopLevel(paramListText, ',')) {
+    const trimmed = raw.trim().replace(/^\.\.\./, '');
+    if (!trimmed) continue;
+    const beforeDefault = splitTopLevel(trimmed, '=')[0].trim();
+    if (beforeDefault.startsWith('{') || beforeDefault.startsWith('[')) {
+      const inner = beforeDefault.replace(/:\s*[\s\S]+$/, '');
+      for (const m of inner.matchAll(new RegExp(`\\b(${id})\\b`, 'g'))) names.add(m[1]);
+      continue;
+    }
+    const name = splitTopLevel(beforeDefault, ':')[0].trim().replace(/\?$/, '');
+    if (isIdentifier(name)) names.add(name);
+  }
+  return names;
+}
+
+// Collect ALL function/method/arrow scopes with accurate body ranges and bound parameter names.
+function collectFunctionScopes(source, mask) {
+  const scopes = [];
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i] !== '(') continue;
+    const before = mask.slice(Math.max(0, i - 32), i);
+    if (/\b(?:if|while|for|switch|return|throw|new)\s*$/.test(before)) continue;
+    const close = closingIndex(source, i);
+    if (close < 0) continue;
+    const tail = mask.slice(close + 1);
+    const arrowMatch = tail.match(/^\s*(?::\s*[^;={\n]{1,120})?=>\s*/);
+    if (arrowMatch) {
+      const afterArrow = close + 1 + arrowMatch[0].length;
+      if (mask[afterArrow] === '{') {
+        const end = closingIndex(source, afterArrow);
+        if (end >= 0) {
+          scopes.push({ headerStart: i, bodyStart: afterArrow, bodyEnd: end, isBlock: true, params: extractBindingNames(source.slice(i + 1, close)) });
+        }
+      } else {
+        const end = expressionEnd(source, mask, afterArrow);
+        scopes.push({ headerStart: i, bodyStart: afterArrow, bodyEnd: end, isBlock: false, params: extractBindingNames(source.slice(i + 1, close)) });
+      }
+      continue;
+    }
+    const isFuncOrMethod = /\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*(?:<[^>\n]*>\s*)?$/.test(before)
+      || /(?:^|[{,;\n])\s*(?:async\s+)?[A-Za-z_$][\w$]*\s*$/.test(before)
+      || /\bcatch\s*$/.test(before);
+    if (isFuncOrMethod) {
+      const braceMatch = tail.match(/^\s*(?::\s*[^;={\n]{1,120})?\{/);
+      if (braceMatch) {
+        const openBrace = close + 1 + braceMatch[0].length - 1;
+        const end = closingIndex(source, openBrace);
+        if (end >= 0) {
+          scopes.push({ headerStart: i, bodyStart: openBrace, bodyEnd: end, isBlock: true, params: extractBindingNames(source.slice(i + 1, close)) });
+        }
+      }
+    }
+  }
+  for (const match of mask.matchAll(new RegExp(`\\b(${id})\\s*=>\\s*`, 'g'))) {
+    const afterArrow = match.index + match[0].length;
+    if (mask[afterArrow] === '{') {
+      const end = closingIndex(source, afterArrow);
+      if (end >= 0) {
+        scopes.push({ headerStart: match.index, bodyStart: afterArrow, bodyEnd: end, isBlock: true, params: new Set([match[1]]) });
+      }
+    } else {
+      const end = expressionEnd(source, mask, afterArrow);
+      scopes.push({ headerStart: match.index, bodyStart: afterArrow, bodyEnd: end, isBlock: false, params: new Set([match[1]]) });
+    }
+  }
+  return scopes;
 }
 
 function functions(source, mask) {
@@ -92,6 +164,17 @@ function functions(source, mask) {
   return results;
 }
 
+function innermostBlockFunctionStart(context, at) {
+  let best = null;
+  for (const fn of context.allFunctionScopes) {
+    if (!fn.isBlock) continue;
+    if (fn.bodyStart < at && at < fn.bodyEnd) {
+      if (!best || fn.bodyStart > best.bodyStart) best = fn;
+    }
+  }
+  return best ? best.bodyStart : -1;
+}
+
 function mutated(context, name, start, end) {
   const target = esc(name), assign = String.raw`(?:=(?!=|>)|[+?&|*/-]=|\+\+|--)`;
   return new RegExp(`\\b${target}\\s*(?:${assign}|\\.[\\w$]+\\s*${assign}|\\[[^\\]]*\\]\\s*${assign}|\\.(?:push|unshift|splice|fill|copyWithin)\\s*\\()|\\bObject\\.assign\\s*\\(\\s*${target}\\b`).test(context.mask.slice(start, end));
@@ -101,33 +184,54 @@ function localDeclaration(context, name, at) {
   const scope = scopeAt(context.mask, at);
   const declaration = context.declarations.filter(item => item.name === name && item.end < at && containsScope(scopeAt(context.mask, item.index), scope)).at(-1);
   if (!declaration || mutated(context, name, declaration.end, at)) return null;
-  if (parameterShadow(context, name, declaration.end, at)) return null;
+  if (parameterShadow(context, name, declaration.index, at)) return null;
   return declaration;
 }
 
+function hasAnyLocalBindingAt(context, name, at, ignoreDeclIndex = -1) {
+  const scope = scopeAt(context.mask, at);
+  // Check const/let/var/function declarations in enclosing scopes before `at`
+  for (const m of context.mask.matchAll(new RegExp(`\\b(?:const|let|var|function)\\s+(${esc(name)})\\b`, 'g'))) {
+    if (m.index === ignoreDeclIndex || m.index >= at) continue;
+    if (containsScope(scopeAt(context.mask, m.index), scope)) return true;
+  }
+  return false;
+}
+
 function parameterShadow(context, name, start, at) {
-  const binding = new RegExp(`\\b${esc(name)}\\b`);
-  if (context.functions.some(fn => fn.index >= start && fn.start < at && at < fn.end && binding.test(fn.params))) return true;
-  // Also check inline arrow callbacks (including single-param `(usePermission) =>` or `usePermission =>`)
-  return [...context.mask.slice(start, at).matchAll(new RegExp(`(${id}|\\([^()]*\\))\\s*=>`, 'g'))]
-    .some(match => binding.test(match[1]));
+  // Only count function/arrow scopes whose body actually encloses `at` (and began at or after `start`).
+  return context.allFunctionScopes.some(fn =>
+    fn.headerStart >= start
+    && fn.bodyStart <= at
+    && at < fn.bodyEnd
+    && fn.params.has(name));
 }
 
 function metaEntityReadConstantValid(context, at) {
-  // Reject if the consumer locally shadows `META_ENTITY_READ` to a different value.
+  if (parameterShadow(context, 'META_ENTITY_READ', 0, at)) return false;
+  const scope = scopeAt(context.mask, at);
+  // Reject if `META_ENTITY_READ` is declared via let/var or to any value other than 'meta.entity.read'
+  for (const m of context.mask.matchAll(/\b(?:let|var)\s+META_ENTITY_READ\b/g)) {
+    if (m.index < at && containsScope(scopeAt(context.mask, m.index), scope)) return false;
+  }
   const decl = localDeclaration(context, 'META_ENTITY_READ', at);
   if (!decl) return true;
   const val = unwrap(decl.expression);
   return val === "'meta.entity.read'" || val === '"meta.entity.read"';
 }
 
-function permissionCall(value, item, contextCanUse = [], metaConstantAllowed = true) {
+function canUseEntityOperationValidAt(context, at) {
+  if (parameterShadow(context, 'canUseEntityOperation', 0, at)) return false;
+  return true;
+}
+
+function permissionCall(value, item, contextCanUse = [], metaConstantAllowed = true, directCanUseAllowed = true) {
   const call = parseCall(value);
   if (!call) return false;
   const allowedKeys = metaConstantAllowed
     ? ['META_ENTITY_READ', '"meta.entity.read"', "'meta.entity.read'"]
     : ['"meta.entity.read"', "'meta.entity.read'"];
-  if (call.name === 'canUseEntityOperation' && call.args.length === 3) {
+  if (directCanUseAllowed && call.name === 'canUseEntityOperation' && call.args.length === 3) {
     return allowedKeys.includes(unwrap(call.args[2]))
       && (!item || [`${item}.entityKey`, `${item}.key`].includes(unwrap(call.args[1])));
   }
@@ -140,16 +244,18 @@ function permissionCall(value, item, contextCanUse = [], metaConstantAllowed = t
 
 function gateProof(context, expression, at, contextCanUse = []) {
   const metaAllowed = metaEntityReadConstantValid(context, at);
+  const directAllowed = canUseEntityOperationValidAt(context, at);
   return requiresGate(expression, atom => {
-    if (permissionCall(atom, undefined, contextCanUse, metaAllowed)) return true;
+    if (permissionCall(atom, undefined, contextCanUse, metaAllowed, directAllowed)) return true;
     if (!isIdentifier(atom)) return false;
     const declaration = localDeclaration(context, atom, at);
-    return Boolean(declaration && requiresGate(declaration.expression, value => permissionCall(value, undefined, contextCanUse, metaAllowed)));
+    return Boolean(declaration && requiresGate(declaration.expression, value => permissionCall(value, undefined, contextCanUse, metaAllowed, directAllowed)));
   });
 }
 
 function collectionProof(context, expression, at, contextCanUse = []) {
   const metaAllowed = metaEntityReadConstantValid(context, at);
+  const directAllowed = canUseEntityOperationValidAt(context, at);
   let value = unwrap(expression);
   if (isIdentifier(value)) {
     const declaration = localDeclaration(context, value, at);
@@ -159,30 +265,27 @@ function collectionProof(context, expression, at, contextCanUse = []) {
   const filter = parseCall(value);
   if (!filter?.name.endsWith('.filter') || filter.args.filter(Boolean).length !== 1) return false;
   const arrow = splitTopLevel(filter.args[0], '=>'), item = unwrap(arrow[0] ?? '').replace(/:\s*[^,)]+$/, '').trim();
-  return arrow.length === 2 && isIdentifier(item) && requiresGate(arrow[1], atom => permissionCall(atom, item, contextCanUse, metaAllowed));
+  return arrow.length === 2 && isIdentifier(item) && requiresGate(arrow[1], atom => permissionCall(atom, item, contextCanUse, metaAllowed, directAllowed));
 }
 
 function resolveRelativeTarget(fromFile, specifier, contexts) {
   if (!specifier.startsWith('.')) return null;
   const raw = path.resolve(path.dirname(fromFile), specifier);
-  // 1. Prefer exact path match first.
-  const exact = contexts.filter(candidate => candidate.file === raw);
-  if (exact.length === 1) return exact[0];
-
-  // 2. Apply module-kind specific extension resolution (`.js`/`.jsx` -> `.ts`/`.tsx`, `.mjs` -> `.mts`, `.cjs` -> `.cts`).
+  // Apply module-kind specific extension resolution, failing closed when ambiguous
+  // (e.g. if both `Foo.js` and `Foo.tsx` coexist in the same directory).
   let candidates = [];
   if (/\.(?:js|jsx)$/i.test(raw)) {
     const stem = raw.replace(/\.(?:js|jsx)$/i, '');
-    candidates = [`${stem}.tsx`, `${stem}.ts`, `${stem}.jsx`, `${stem}.js`];
+    candidates = [...new Set([raw, `${stem}.tsx`, `${stem}.ts`, `${stem}.jsx`, `${stem}.js`])];
   } else if (/\.mjs$/i.test(raw)) {
     const stem = raw.replace(/\.mjs$/i, '');
-    candidates = [`${stem}.mts`, `${stem}.mjs`];
+    candidates = [...new Set([raw, `${stem}.mts`, `${stem}.mjs`])];
   } else if (/\.cjs$/i.test(raw)) {
     const stem = raw.replace(/\.cjs$/i, '');
-    candidates = [`${stem}.cts`, `${stem}.cjs`];
+    candidates = [...new Set([raw, `${stem}.cts`, `${stem}.cjs`])];
   } else {
-    candidates = ['.tsx', '.jsx', '.ts', '.js', '.mts', '.mjs', '/index.tsx', '/index.jsx', '/index.ts', '/index.js']
-      .map(suffix => raw + suffix);
+    candidates = [raw, ...['.tsx', '.jsx', '.ts', '.js', '.mts', '.mjs', '/index.tsx', '/index.jsx', '/index.ts', '/index.js']
+      .map(suffix => raw + suffix)];
   }
   const matched = contexts.filter(candidate => candidates.includes(candidate.file));
   return matched.length === 1 ? matched[0] : null;
@@ -200,6 +303,17 @@ function exportedNames(context) {
     }
   }
   return names;
+}
+
+function publicExportNames(context, localName, inlineExport) {
+  const namedExports = exportedNames(context);
+  const out = new Set();
+  if (inlineExport) out.add(localName);
+  if (namedExports.has(localName)) out.add(localName);
+  for (const entry of namedExports) {
+    if (entry.startsWith(`${localName}::`)) out.add(entry.slice(localName.length + 2));
+  }
+  return [...out];
 }
 
 function importedComponent(context, name, contexts) {
@@ -232,9 +346,10 @@ function parseInlineObjectEntries(objectLiteral) {
   for (const entry of rawEntries) {
     // Spreads or computed keys can overwrite or introduce arbitrary methods -> fail closed.
     if (entry.startsWith('...') || entry.startsWith('[')) return null;
-    // Shorthand method: `canUse(entityKey, permissionKey) { return ...; }`
-    const shorthand = entry.match(new RegExp(`^(${id})\\s*\\(`));
+    // Shorthand method: `[async] canUse(entityKey, permissionKey) { return ...; }`
+    const shorthand = entry.match(new RegExp(`^(?:(async)\\s+)?(${id})\\s*\\(`));
     if (shorthand) {
+      const isAsync = Boolean(shorthand[1]);
       const openParen = shorthand[0].length - 1;
       const closeParen = closingIndex(entry, openParen);
       if (closeParen < 0) return null;
@@ -247,12 +362,11 @@ function parseInlineObjectEntries(objectLiteral) {
       const params = splitTopLevel(entry.slice(openParen + 1, closeParen), ',')
         .map(p => p.split(/[:=]/)[0].trim())
         .filter(Boolean);
-      parsed.push({ name: shorthand[1], kind: 'method', params, body: entry.slice(bodyStart, bodyEnd + 1) });
+      parsed.push({ name: shorthand[2], kind: 'method', async: isAsync, params, body: entry.slice(bodyStart, bodyEnd + 1) });
       continue;
     }
     const pair = splitTopLevel(entry, ':');
     if (pair.length === 1 && isIdentifier(entry)) {
-      // Shorthand property `{ canUse }` — opaque value!
       parsed.push({ name: entry, kind: 'opaque', raw: entry });
       continue;
     }
@@ -262,8 +376,14 @@ function parseInlineObjectEntries(objectLiteral) {
       const rhs = unwrap(pair.slice(1).join(':'));
       const arrow = splitTopLevel(rhs, '=>');
       if (arrow.length === 2) {
-        const params = splitTopLevel(unwrap(arrow[0]), ',').map(p => p.split(/[:=]/)[0].trim()).filter(Boolean);
-        parsed.push({ name: key, kind: 'method', params, body: arrow[1].trim() });
+        let lhs = arrow[0].trim();
+        let isAsync = false;
+        if (/^async\b/.test(lhs)) {
+          isAsync = true;
+          lhs = lhs.replace(/^async\s+/, '').trim();
+        }
+        const params = splitTopLevel(unwrap(lhs), ',').map(p => p.split(/[:=]/)[0].trim()).filter(Boolean);
+        parsed.push({ name: key, kind: 'method', async: isAsync, params, body: arrow[1].trim() });
       } else {
         parsed.push({ name: key, kind: 'opaque', raw: rhs });
       }
@@ -274,40 +394,43 @@ function parseInlineObjectEntries(objectLiteral) {
   return parsed;
 }
 
-function extractObjectPropertyMethods(objectLiteral) {
-  const entries = parseInlineObjectEntries(objectLiteral);
-  if (!entries) return [];
-  const counts = new Map();
-  for (const entry of entries) counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
-  // Reject duplicate property keys (later property can silently overwrite an earlier safe method).
-  return entries.filter(entry => entry.kind === 'method' && counts.get(entry.name) === 1);
-}
-
-function delegatesDirectlyToCanUseEntityOperation(method) {
+function delegatesDirectlyToCanUseEntityOperation(method, allEntries, memoDeps, context, providerAt) {
+  if (method.async) return false;
   if (method.params.length !== 2 || !method.params.every(isIdentifier)) return false;
+  if (parameterShadow(context, 'canUseEntityOperation', 0, providerAt)) return false;
   const [entityParam, permissionParam] = method.params;
   const expression = extractBodyReturnExpression(method.body);
   if (!expression) return false;
+
+  // Bind the 1st argument (`access`) to the Provider's actual access state:
+  // 1. If the provided object exposes an `access` property, the 1st argument MUST match it.
+  // 2. If built inside `useMemo(..., [deps])`, the 1st argument (or its root object) MUST appear in `deps`.
+  const exposedAccessEntry = allEntries.find(e => e.name === 'access' && e.kind === 'opaque');
+  const exposedAccessExpr = exposedAccessEntry ? unwrap(exposedAccessEntry.raw) : null;
+
   return requiresGate(expression, atom => {
     const call = parseCall(atom);
-    return call?.name === 'canUseEntityOperation'
-      && call.args.length === 3
-      && unwrap(call.args[1]) === entityParam
-      && unwrap(call.args[2]) === permissionParam;
+    if (call?.name !== 'canUseEntityOperation' || call.args.length !== 3) return false;
+    if (unwrap(call.args[1]) !== entityParam || unwrap(call.args[2]) !== permissionParam) return false;
+    const accessArg = unwrap(call.args[0]);
+    if (!isMemberOrIdentifier(accessArg)) return false;
+    if (exposedAccessExpr && accessArg !== exposedAccessExpr) return false;
+    if (memoDeps !== null) {
+      const rootId = accessArg.split('.')[0];
+      if (!memoDeps.includes(accessArg) && !memoDeps.includes(rootId)) return false;
+    }
+    return true;
   });
 }
 
-function fallbackMethodIsFalse(fallbackObject, methodName) {
+function fallbackMethodIsFalse(fallbackObject, methodName, allowNullish = false) {
   const value = unwrap(fallbackObject);
-  if (value === 'null' || value === 'undefined') return true;
-  // Require a spread-free inline object literal; opaque variables fail closed.
+  if (value === 'null' || value === 'undefined') return allowNullish;
+  // Require a spread-free inline object literal with an explicit synchronous `methodName` returning `false`.
   const entries = parseInlineObjectEntries(value);
   if (!entries) return false;
   const matching = entries.filter(item => item.name === methodName);
-  // If methodName is absent from a spread-free inline object literal, calling it throws rather than allowing.
-  if (matching.length === 0) return true;
-  // Duplicate keys or opaque non-method values (`{ canUse: allowAll }` / `{ canUse }`) MUST fail closed!
-  if (matching.length !== 1 || matching[0].kind !== 'method') return false;
+  if (matching.length !== 1 || matching[0].kind !== 'method' || matching[0].async) return false;
   const expression = extractBodyReturnExpression(matching[0].body);
   return expression !== null && unwrap(expression) === 'false';
 }
@@ -321,52 +444,77 @@ function stripUseMemoTypeArgs(expr) {
   return `useMemo${expr.slice(afterGeneric)}`;
 }
 
-function extractProvidedObjectLiteral(context, valueExpression, at) {
+function extractMemoDeps(depsArg) {
+  const trimmed = unwrap(depsArg ?? '');
+  if (!trimmed.startsWith('[') || closingIndex(trimmed, 0) !== trimmed.length - 1) return [];
+  return splitTopLevel(trimmed.slice(1, -1), ',').map(s => unwrap(s)).filter(Boolean);
+}
+
+function extractFactoryReturnedObjectLiteral(context, factoryExpr, at) {
+  let rawFactory = unwrap(factoryExpr);
+  if (isIdentifier(rawFactory)) {
+    const decl = localDeclaration(context, rawFactory, at);
+    if (decl) {
+      rawFactory = unwrap(decl.expression);
+    } else {
+      const fn = context.functions.find(f => f.kind === 'declaration' && f.name === rawFactory && containsScope(scopeAt(context.mask, f.index), scopeAt(context.mask, at)));
+      if (!fn) return null;
+      rawFactory = `(${fn.params}) => ${context.source.slice(fn.start, fn.end + 1)}`;
+    }
+  }
+  const arrow = splitTopLevel(rawFactory, '=>');
+  if (arrow.length !== 2) return null;
+  const rawBody = arrow[1].trim();
+  const body = unwrap(rawBody);
+  if (rawBody.startsWith('(') && body.startsWith('{') && closingIndex(body, 0) === body.length - 1) {
+    return body;
+  }
+  if (body.startsWith('{') && closingIndex(body, 0) === body.length - 1) {
+    const bodyMask = codeMask(body);
+    const returns = [...bodyMask.matchAll(/\breturn(?![\w$])/g)];
+    const objectReturns = [];
+    let lastReturnEnd = -1;
+    for (const ret of returns) {
+      if (ret.index < lastReturnEnd) continue;
+      const start = ret.index + ret[0].length;
+      const expr = splitTopLevel(body.slice(start, -1), ';')[0];
+      lastReturnEnd = start + expr.length;
+      const returned = unwrap(expr);
+      if (returned === 'null' || returned === 'undefined') continue;
+      if (returned.startsWith('{') && closingIndex(returned, 0) === returned.length - 1) {
+        objectReturns.push(returned);
+      } else {
+        return null;
+      }
+    }
+    return objectReturns.length === 1 ? objectReturns[0] : null;
+  }
+  return null;
+}
+
+function extractProvidedObjectInfo(context, valueExpression, at) {
   let expr = unwrap(valueExpression);
+  let exprAt = at;
   if (isIdentifier(expr)) {
     const decl = localDeclaration(context, expr, at);
     if (!decl) return null;
     expr = unwrap(decl.expression);
+    exprAt = decl.index;
   }
-  if (expr.startsWith('{') && closingIndex(expr, 0) === expr.length - 1) return expr;
+  if (expr.startsWith('{') && closingIndex(expr, 0) === expr.length - 1) {
+    return { objectLiteral: expr, memoDeps: null };
+  }
   const memoCall = parseCall(stripUseMemoTypeArgs(expr));
-  if (memoCall?.name === 'useMemo' && memoCall.args.length >= 1) {
-    const arrow = splitTopLevel(memoCall.args[0], '=>');
-    if (arrow.length !== 2) return null;
-    const rawBody = arrow[1].trim();
-    const body = unwrap(rawBody);
-    // Concise arrow returning a parenthesized object literal: `() => ({ ... })`
-    if (rawBody.startsWith('(') && body.startsWith('{') && closingIndex(body, 0) === body.length - 1) {
-      return body;
-    }
-    if (body.startsWith('{') && closingIndex(body, 0) === body.length - 1) {
-      const bodyMask = codeMask(body);
-      // Match `return` even with zero space before `{`, `(`, etc. (e.g. `return{...}` or `return(x)`)
-      const returns = [...bodyMask.matchAll(/\breturn(?![\w$])/g)];
-      const objectReturns = [];
-      let lastReturnEnd = -1;
-      for (const ret of returns) {
-        if (ret.index < lastReturnEnd) continue;
-        const start = ret.index + ret[0].length;
-        const expression = splitTopLevel(body.slice(start, -1), ';')[0];
-        lastReturnEnd = start + expression.length;
-        const returned = unwrap(expression);
-        if (returned === 'null' || returned === 'undefined') continue;
-        if (returned.startsWith('{') && closingIndex(returned, 0) === returned.length - 1) {
-          objectReturns.push(returned);
-        } else {
-          return null;
-        }
-      }
-      return objectReturns.length === 1 ? objectReturns[0] : null;
-    }
+  if (memoCall?.name === 'useMemo' && memoCall.args.length >= 2) {
+    const objectLiteral = extractFactoryReturnedObjectLiteral(context, memoCall.args[0], exprAt);
+    if (!objectLiteral) return null;
+    return { objectLiteral, memoDeps: extractMemoDeps(memoCall.args[1]) };
   }
   return null;
 }
 
 function providerOverridesCanUseEntityOperation(context) {
-  // Reject if provider file declares a local `canUseEntityOperation` that does not import the real model.
-  return new RegExp(`\\b(?:const|let|var|function)\\s+canUseEntityOperation\\b`).test(context.mask);
+  return /\b(?:const|let|var|function)\s+canUseEntityOperation\b/.test(context.mask);
 }
 
 function contextDefaultValueSafe(context, ctxName, methodName) {
@@ -376,7 +524,100 @@ function contextDefaultValueSafe(context, ctxName, methodName) {
   if (!call || (call.name !== 'createContext' && call.name !== 'React.createContext')) return false;
   const defaultArg = call.args[0];
   if (!defaultArg || !defaultArg.trim()) return true;
-  return fallbackMethodIsFalse(defaultArg, methodName);
+  return fallbackMethodIsFalse(defaultArg, methodName, true);
+}
+
+function evaluateProviderTagSafeMethods(context, ctxName, tagStart, tagContentEnd) {
+  let idx = tagStart;
+  let valueExpr = null;
+  let uncertain = false;
+  while (idx < tagContentEnd) {
+    if (context.mask[idx] === '{') {
+      const end = closingIndex(context.source, idx);
+      if (end < 0) { uncertain = true; break; }
+      uncertain = true;
+      idx = end + 1;
+      continue;
+    }
+    const valProp = context.mask.slice(idx).match(/^value\s*=\s*\{/);
+    if (valProp) {
+      const open = idx + valProp[0].length - 1;
+      const end = closingIndex(context.source, open);
+      if (end < 0) { uncertain = true; break; }
+      if (valueExpr !== null) uncertain = true;
+      valueExpr = context.source.slice(open + 1, end);
+      idx = end + 1;
+      continue;
+    }
+    idx++;
+  }
+  if (uncertain || valueExpr === null || providerOverridesCanUseEntityOperation(context)) {
+    return new Set();
+  }
+  const info = extractProvidedObjectInfo(context, valueExpr, tagStart);
+  if (!info) return new Set();
+  const entries = parseInlineObjectEntries(info.objectLiteral);
+  if (!entries) return new Set();
+  const counts = new Map();
+  for (const entry of entries) counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
+  return new Set(
+    entries
+      .filter(entry => entry.kind === 'method' && counts.get(entry.name) === 1
+        && delegatesDirectlyToCanUseEntityOperation(entry, entries, info.memoDeps, context, tagStart))
+      .map(entry => entry.name),
+  );
+}
+
+function collectProviderTagsForName(context, localCtxName) {
+  const results = [];
+  const pattern = new RegExp(`<${esc(localCtxName)}\\.Provider\\b`, 'g');
+  for (const match of context.mask.matchAll(pattern)) {
+    const start = match.index + match[0].length;
+    let end = start;
+    while (end < context.mask.length && context.mask[end] !== '>') {
+      if (context.mask[end] === '{') {
+        const close = closingIndex(context.source, end);
+        if (close < 0) break;
+        end = close + 1;
+        continue;
+      }
+      end++;
+    }
+    results.push(evaluateProviderTagSafeMethods(context, localCtxName, start, end));
+  }
+  return results;
+}
+
+function collectExternalProviderMethodSets(providerContext, ctxPublicNames, contexts) {
+  if (!ctxPublicNames.length) return [];
+  const sets = [];
+  const namedImports = /\bimport\s*\{([^}]+)\}\s*from\s*(['"])([^'"]+)\2/g;
+  const nsImports = /\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*(['"])([^'"]+)\2/g;
+  for (const other of contexts) {
+    if (other.file === providerContext.file) continue;
+    for (const match of other.source.matchAll(namedImports)) {
+      if (other.mask.slice(match.index, match.index + 6) !== 'import' || !match[3].startsWith('.')) continue;
+      const resolved = resolveRelativeTarget(other.file, match[3], contexts);
+      if (!resolved || resolved.file !== providerContext.file) continue;
+      for (const part of match[1].split(',')) {
+        const clean = part.trim();
+        if (!clean || /^type\s+/.test(clean)) continue;
+        const pieces = clean.split(/\s+as\s+/).map(s => s.trim()).filter(Boolean);
+        if (pieces.length && ctxPublicNames.includes(pieces[0])) {
+          sets.push(...collectProviderTagsForName(other, pieces.at(-1)));
+        }
+      }
+    }
+    for (const match of other.source.matchAll(nsImports)) {
+      if (other.mask.slice(match.index, match.index + 6) !== 'import' || !match[2].startsWith('.')) continue;
+      const resolved = resolveRelativeTarget(other.file, match[2], contexts);
+      if (!resolved || resolved.file !== providerContext.file) continue;
+      for (const pub of ctxPublicNames) {
+        sets.push(...collectProviderTagsForName(other, `${match[1]}.${pub}`));
+      }
+    }
+  }
+  return sets;
 }
 
 function findProvenContextCanUseHooks(contexts) {
@@ -384,74 +625,38 @@ function findProvenContextCanUseHooks(contexts) {
   for (const context of contexts) {
     if (providerOverridesCanUseEntityOperation(context)) continue;
 
-    // Collect EVERY `<Ctx.Provider ...>` occurrence and intersect safe methods per Context.
-    const providerPattern = new RegExp(`<(${id})\\.Provider\\b`, 'g');
+    // Identify all `createContext(...)` declarations in this file and intersect ALL Providers
+    // across both this file and any other file importing an exported Context.
     const providers = new Map();
-    for (const match of context.mask.matchAll(providerPattern)) {
-      const ctxName = match[1];
-      let idx = match.index + match[0].length;
-      let valueExpr = null;
-      let uncertain = false;
-      while (idx < context.mask.length && context.mask[idx] !== '>') {
-        if (context.mask[idx] === '{') {
-          const end = closingIndex(context.source, idx);
-          if (end < 0) { uncertain = true; break; }
-          uncertain = true;
-          idx = end + 1;
-          continue;
-        }
-        const valProp = context.mask.slice(idx).match(/^value\s*=\s*\{/);
-        if (valProp) {
-          const open = idx + valProp[0].length - 1;
-          const end = closingIndex(context.source, open);
-          if (end < 0) { uncertain = true; break; }
-          if (valueExpr !== null) uncertain = true;
-          valueExpr = context.source.slice(open + 1, end);
-          idx = end + 1;
-          continue;
-        }
-        idx++;
+    for (const decl of context.declarations) {
+      const call = parseCall(decl.expression);
+      if (!call || (call.name !== 'createContext' && call.name !== 'React.createContext')) continue;
+      const ctxName = decl.name;
+      const inlineExport = /\bexport\s+$/.test(context.mask.slice(Math.max(0, decl.index - 16), decl.index));
+      const ctxPublicNames = publicExportNames(context, ctxName, inlineExport);
+      const allProviderSets = [
+        ...collectProviderTagsForName(context, ctxName),
+        ...collectExternalProviderMethodSets(context, ctxPublicNames, contexts),
+      ];
+      if (!allProviderSets.length) continue;
+      let intersection = new Set(allProviderSets[0]);
+      for (const nextSet of allProviderSets.slice(1)) {
+        intersection = new Set([...intersection].filter(m => nextSet.has(m)));
       }
-      let safeMethods = new Set();
-      if (!uncertain && valueExpr !== null) {
-        const obj = extractProvidedObjectLiteral(context, valueExpr, match.index);
-        if (obj) {
-          safeMethods = new Set(
-            extractObjectPropertyMethods(obj)
-              .filter(delegatesDirectlyToCanUseEntityOperation)
-              .map(item => item.name),
-          );
-        }
-      }
-      if (!providers.has(ctxName)) {
-        providers.set(ctxName, safeMethods);
-      } else {
-        // Intersect across all Providers for the same Context so an unsafe second Provider fails closed.
-        const prev = providers.get(ctxName);
-        providers.set(ctxName, new Set([...prev].filter(m => safeMethods.has(m))));
-      }
+      if (intersection.size > 0) providers.set(ctxName, intersection);
     }
     if (!providers.size) continue;
-
-    const namedExports = exportedNames(context);
-    const exportNamesFor = (localName, isInlineExport) => {
-      const out = new Set();
-      if (isInlineExport) out.add(localName);
-      if (namedExports.has(localName)) out.add(localName);
-      for (const entry of namedExports) {
-        if (entry.startsWith(`${localName}::`)) out.add(entry.slice(localName.length + 2));
-      }
-      return [...out];
-    };
 
     const hookDecls = [
       ...context.declarations.map(d => ({
         name: d.name,
+        declIndex: d.index,
         inlineExport: /\bexport\s+$/.test(context.mask.slice(Math.max(0, d.index - 16), d.index)),
         expression: d.expression,
       })),
       ...context.functions.filter(fn => fn.kind === 'declaration').map(fn => ({
         name: fn.name,
+        declIndex: fn.index,
         inlineExport: /\bexport\s+$/.test(context.mask.slice(Math.max(0, fn.index - 16), fn.index)),
         expression: `(${fn.params}) => ${context.source.slice(fn.start, fn.end + 1)}`,
       })),
@@ -471,13 +676,15 @@ function findProvenContextCanUseHooks(contexts) {
       const methods = providers.get(ctxName);
       if (!methods || !methods.size) continue;
       const fallback = coalesce.length === 2 ? unwrap(coalesce[1]) : null;
-      const publicNames = exportNamesFor(hook.name, hook.inlineExport);
+      const publicNames = publicExportNames(context, hook.name, hook.inlineExport);
       for (const methodName of methods) {
         if (!contextDefaultValueSafe(context, ctxName, methodName)) continue;
-        if (fallback && !fallbackMethodIsFalse(fallback, methodName)) continue;
+        // An explicit object fallback after `??` must explicitly define `methodName` returning `false` (no `{}` or async).
+        if (fallback && !fallbackMethodIsFalse(fallback, methodName, false)) continue;
         hooks.push({
           file: context.file,
           localName: hook.name,
+          declIndex: hook.declIndex,
           exportedNames: publicNames,
           methodName,
         });
@@ -488,12 +695,16 @@ function findProvenContextCanUseHooks(contexts) {
 }
 
 function resolveContextCanUseCalls(context, contexts, provenHooks, at) {
+  // localHookName -> { methods: Set<string>, ownDeclIndex: number (-1 if imported) }
   const reachable = new Map();
-  const addReachable = (localHookName, methodName) => {
-    reachable.set(localHookName, [...new Set([...(reachable.get(localHookName) ?? []), methodName])]);
+  const addReachable = (localHookName, methodName, ownDeclIndex) => {
+    if (!reachable.has(localHookName)) {
+      reachable.set(localHookName, { methods: new Set(), ownDeclIndex });
+    }
+    reachable.get(localHookName).methods.add(methodName);
   };
   for (const hook of provenHooks) {
-    if (hook.file === context.file) addReachable(hook.localName, hook.methodName);
+    if (hook.file === context.file) addReachable(hook.localName, hook.methodName, hook.declIndex);
   }
   const imports = /\bimport\s*\{([^}]+)\}\s*from\s*(['"])([^'"]+)\2/g;
   for (const match of context.source.matchAll(imports)) {
@@ -509,7 +720,7 @@ function resolveContextCanUseCalls(context, contexts, provenHooks, at) {
       const localName = pieces.at(-1);
       for (const hook of provenHooks) {
         if (hook.file === resolved.file && hook.exportedNames.includes(importedName)) {
-          addReachable(localName, hook.methodName);
+          addReachable(localName, hook.methodName, -1);
         }
       }
     }
@@ -519,40 +730,44 @@ function resolveContextCanUseCalls(context, contexts, provenHooks, at) {
   const scope = scopeAt(context.mask, at);
   const callNames = [];
 
+  const hookIsUnshadowed = (hookName, useIndex) => {
+    const entry = reachable.get(hookName);
+    if (!entry) return false;
+    if (parameterShadow(context, hookName, 0, useIndex)) return false;
+    if (hasAnyLocalBindingAt(context, hookName, useIndex, entry.ownDeclIndex)) return false;
+    return true;
+  };
+
   // 1. `const permission = usePermission();` (with optional TS type annotation)
   for (const decl of context.declarations) {
     if (decl.end >= at || !containsScope(scopeAt(context.mask, decl.index), scope)) continue;
     const call = parseCall(decl.expression);
-    if (!call || call.args.filter(Boolean).length !== 0 || !reachable.has(call.name)) continue;
-    // Reject if the hook identifier itself is shadowed by a function/arrow parameter!
-    if (parameterShadow(context, call.name, 0, decl.index)) continue;
-    if (mutated(context, decl.name, decl.end, at) || parameterShadow(context, decl.name, decl.end, at)) continue;
-    for (const methodName of reachable.get(call.name)) {
+    if (!call || call.args.filter(Boolean).length !== 0 || !hookIsUnshadowed(call.name, decl.index)) continue;
+    if (mutated(context, decl.name, decl.end, at) || parameterShadow(context, decl.name, decl.index, at)) continue;
+    for (const methodName of reachable.get(call.name).methods) {
       callNames.push(`${decl.name}.${methodName}`);
     }
   }
 
-  // 2. `const { canUse } = usePermission();` — validate full RHS (reject `usePermission().other`)
+  // 2. `const { canUse } = usePermission();` — use ASI-aware expressionEnd so multiline `.other` is rejected!
   const destructPattern = /\bconst\s*\{([^}]+)\}\s*(?::\s*[^=\n]+)?=\s*/g;
   for (const match of context.mask.matchAll(destructPattern)) {
     const rhsStart = match.index + match[0].length;
     if (rhsStart >= at || !containsScope(scopeAt(context.mask, match.index), scope)) continue;
-    const rhsRaw = splitTopLevel(context.source.slice(rhsStart, at), ';')[0].split(/\r?\n/)[0].trim();
+    const rhsEnd = Math.min(at, expressionEnd(context.source, context.mask, rhsStart));
+    const rhsRaw = context.source.slice(rhsStart, rhsEnd).trim();
     const call = parseCall(rhsRaw);
-    if (!call || call.args.filter(Boolean).length !== 0 || !reachable.has(call.name)) continue;
-    if (parameterShadow(context, call.name, 0, match.index)) continue;
-    const declEnd = rhsStart + rhsRaw.length;
-    const allowedMethods = new Set(reachable.get(call.name));
+    if (!call || call.args.filter(Boolean).length !== 0 || !hookIsUnshadowed(call.name, match.index)) continue;
+    const allowedMethods = reachable.get(call.name).methods;
     const braceInner = context.source.slice(match.index + match[0].indexOf('{') + 1, match.index + match[0].indexOf('}'));
     for (const part of braceInner.split(',')) {
       const trimmed = part.trim();
-      // Reject destructuring defaults (`{ canUse = allow }`) — fail closed.
       if (!trimmed || trimmed.includes('=')) continue;
       const pieces = trimmed.split(':').map(s => s.trim()).filter(Boolean);
       if (pieces.length < 1 || pieces.length > 2 || !pieces.every(isIdentifier)) continue;
       const [prop, alias = prop] = pieces;
       if (!allowedMethods.has(prop)) continue;
-      if (mutated(context, alias, declEnd, at) || parameterShadow(context, alias, declEnd, at)) continue;
+      if (mutated(context, alias, rhsEnd, at) || parameterShadow(context, alias, match.index, at)) continue;
       callNames.push(alias);
     }
   }
@@ -575,19 +790,29 @@ function forwardedProps(context, definition) {
 }
 
 function renderedTags(context, definition) {
+  // Include ALL returns belonging to `definition` (including returns inside `if`/`else`/`switch`
+  // blocks), while excluding returns inside nested inner functions/callbacks.
   const returns = [...context.mask.matchAll(/\breturn(?![\w$])/g)]
-    .filter(match => definition.start < match.index && match.index < definition.end && scopeAt(context.mask, match.index).at(-1) === definition.start)
+    .filter(match => definition.start < match.index
+      && match.index < definition.end
+      && innermostBlockFunctionStart(context, match.index) === definition.start)
     .map(match => {
-      const start = match.index + match[0].length;
-      const expression = splitTopLevel(context.source.slice(start, definition.end), ';')[0];
-      return { start, end: start + expression.length, expression: codeMask(expression) };
+      let start = match.index + match[0].length;
+      while (start < definition.end && /[ \t]/.test(context.source[start])) start++;
+      const end = Math.min(definition.end, expressionEnd(context.source, context.mask, start));
+      const expression = context.source.slice(start, end);
+      return { start, end, returnIndex: match.index, expression: codeMask(expression) };
     });
   return context.tags.filter(tag => definition.start < tag.index && tag.index < definition.end
     && returns.some(result => (result.start <= tag.index && tag.index < result.end)
-      || context.declarations.some(declaration => definition.start < declaration.index && declaration.index < tag.index && tag.index < declaration.end && declaration.end < result.start
+      || context.declarations.some(declaration => definition.start < declaration.index
+        && declaration.index < tag.index
+        && tag.index < declaration.end
+        && declaration.end < result.returnIndex
         && splitTopLevel(declaration.expression, '=>').length === 1
         && (unwrap(declaration.expression).startsWith('<') || splitTopLevel(declaration.expression, '?').length === 2)
-        && scopeAt(context.mask, declaration.index).at(-1) === definition.start
+        && innermostBlockFunctionStart(context, declaration.index) === definition.start
+        && containsScope(scopeAt(context.mask, declaration.index), scopeAt(context.mask, result.returnIndex))
         && (new RegExp(`\\{\\s*${esc(declaration.name)}\\s*\\}`).test(result.expression)
           || unwrap(result.expression) === declaration.name))));
 }
@@ -600,7 +825,15 @@ function renderedNavigation(context, definition) {
 export function navigationGate(entries) {
   const contexts = entries.map(entry => {
     const source = stripComments(entry.source), mask = codeMask(source);
-    return { file: path.resolve(entry.file), source, mask, declarations: declarations(source), functions: functions(source, mask), tags: tags(source, mask) };
+    return {
+      file: path.resolve(entry.file),
+      source,
+      mask,
+      declarations: declarations(source),
+      functions: functions(source, mask),
+      allFunctionScopes: collectFunctionScopes(source, mask),
+      tags: tags(source, mask),
+    };
   });
   const provenHooks = findProvenContextCanUseHooks(contexts);
   return contexts.some(context => {

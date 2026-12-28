@@ -176,6 +176,16 @@ test('Service write surfaces are rejected across P1-01..P1-05 and P2-01 cases', 
     ['official adapter methods deleteRecords/uploadFiles/deleteFile (P1-05)', [{ file: 'apps/service/src/app.ts', source: `await repo.deleteRecords(entityKey, ids); await repo.uploadFiles(entityKey, id, fieldKey, files); await repo.deleteFile(entityKey, id, fieldKey, file);` }]],
     ['NS.readonly does not swallow next statement (P2-01)', [{ file: 'apps/service/src/make-client/records.ts', source: `type X = NS.readonly\nrecords.create(data);` }]],
     ['Workflow bpm-process-submit', [{ file: 'apps/service/src/routes/bpm.ts', source: `gateway.fetchRaw(ctx, '/workflow/v1/bpm-process-submit', { method: 'POST', body });` }]],
+    // Round 3 regressions (R1, R2, R3):
+    ['string concat route path (R1)', [{ file: 'apps/service/src/app.ts', source: `app.post('/api/make/app' + '/entities/order/records', save);` }]],
+    ['fastify.route with const method (R1)', [{ file: 'apps/service/src/app.ts', source: `const method = 'POST'; fastify.route({ method, url: '/records', handler: save });` }]],
+    ['Hono app.on with const method (R1)', [{ file: 'apps/service/src/app.ts', source: `const M = 'POST'; app.on(M, '/records', save);` }]],
+    ['local Map in sibling function does not hide records.create (R2)', [{ file: 'apps/service/src/app.ts', source: `function cache() { const records = new Map(); } function save(records) { records.create(data); }` }]],
+    ['records.delete(id) is caught when not local Map/Set (R2)', [{ file: 'apps/service/src/app.ts', source: `export async function del(records, id) { return records.delete(id); }` }]],
+    ['assistant.request pointing to /data/v1/record is NOT exempted by receiver name (R3)', [{ file: 'apps/service/src/app.ts', source: `assistant.request('/data/v1/record', { method: 'POST', target: 'MakeService.CreateResource' });` }]],
+    ['trailing spread overrides GetResource with CreateResource (R3)', [{ file: 'apps/service/src/make-client/records.ts', source: `gateway.fetchRaw(ctx, '/data/v1/record', { target: 'MakeService.GetResource', ...{ target: 'MakeService.CreateResource' } });` }]],
+    ['trailing spread overrides GET with POST (R3)', [{ file: 'apps/service/src/app.ts', source: `fetch('/records', { method: 'GET', ...{ method: 'POST' } });` }]],
+    ['post-declaration options mutation to POST (R3)', [{ file: 'apps/service/src/app.ts', source: `const options = { method: 'GET' }; options.method = 'POST'; fetch('/records', options);` }]],
   ]) {
     const res = auditServiceReadOnlySurface(entries);
     assert.ok(res.findings.length > 0, `${label}: expected WRITE_FOUND finding`);
@@ -187,6 +197,9 @@ test('unresolved Service write candidates produce UNPROVEN (never VERIFIED_READ_
     ['unresolved route path variable', [{ file: 'apps/service/src/app.ts', source: `app.post(EXTERNAL_ROUTE, saveHandler);` }]],
     ['unresolved Make Data target options', [{ file: 'apps/service/src/make-client/records.ts', source: `gateway.fetchRaw(ctx, '/data/v1/record', dynamicOptions);` }]],
     ['unresolved raw HTTP POST handler', [{ file: 'apps/service/src/server.ts', source: `if (req.method === 'POST') handleDynamic(req, res);` }]],
+    ['unresolved fetch POST URL (R1)', [{ file: 'apps/service/src/app.ts', source: `fetch(DATA_PATH, { method: 'POST', headers });` }]],
+    ['unresolved gateway.fetchRaw URL + opts (R1)', [{ file: 'apps/service/src/app.ts', source: `gateway.fetchRaw(ctx, DATA_PATH, opts);` }]],
+    ['parameter shadows outer auth const route (R2)', [{ file: 'apps/service/src/app.ts', source: `const P = '/auth/logout'; function mount(P) { app.post(P, save); }` }]],
   ]) {
     const res = auditServiceReadOnlySurface(entries);
     assert.equal(res.findings.length, 0, `${label}: should not claim definite write`);
@@ -250,6 +263,13 @@ test('UI write surfaces are rejected across P1-01, P1-02, P1-05 cases', () => {
     ['CanvasTable editType custom (P1-05)', `const col = { key: 'title', editType: 'custom' };`],
     ['CanvasTable setCellData (P1-05)', `tableRef.current.setCellData(rowKey, 'title', next);`],
     ['UI direct Make Data write fetch (P1-05)', `fetch('/api/make/data/v1/record', { method: 'POST', headers: { 'X-Make-Target': 'MakeService.CreateResource' } });`],
+    // Round 3 regressions (R1, R3, R4):
+    ['optional chaining auth.api.post?. (R1)', `auth.api.post?.('/records', body);`],
+    ['nested JSX spread containing onCellEditCommit (R4)', `const props = { ...{ onCellEditCommit: save } }; export const P = () => <CanvasTable {...props} />;`],
+    ['side-effect import make-app-actions (R4)', `import '@qfei-design/make-app-actions';`],
+    ['CommonJS require make-app-actions (R4)', `const actions = require('@qfei-design/make-app-actions');`],
+    ['UI fetch trailing spread overrides GET with POST (R3)', `fetch('/records', { method: 'GET', ...{ method: 'POST' } });`],
+    ['UI fetch mutated local options (R3)', `const opts = { method: 'GET' }; opts.method = 'POST'; fetch('/records', opts);`],
   ]) {
     const res = auditUiReadOnlySurface([{ file: 'apps/ui/src/pages/ObjectPage.tsx', source }]);
     assert.ok(res.findings.length > 0, `${label}: expected UI WRITE_FOUND finding`);
@@ -259,6 +279,7 @@ test('UI write surfaces are rejected across P1-01, P1-02, P1-05 cases', () => {
 test('unresolved UI write candidates produce UNPROVEN (P1-01, P1-05)', () => {
   for (const [label, source] of [
     ['unresolved JSX spread on CanvasTable', `export const P = ({ externalProps }) => <CanvasTable {...externalProps} />;`],
+    ['nested unresolved JSX spread on CanvasTable (R4)', `export const P = ({ externalProps }) => { const props = { ...externalProps }; return <CanvasTable {...props} />; };`],
     ['unresolved URL in auth.api.post', `auth.api.post(EXTERNAL_ENDPOINT, body);`],
     ['unresolved options in fetch to /records', `fetch('/api/make/app/entities/order/records', externalOpts);`],
   ]) {
@@ -278,4 +299,44 @@ test('auditReadOnlyWriteSurface returns three-state VERIFIED_READ_ONLY / UNPROVE
   assert.equal(auditReadOnlyWriteSurface(cleanUi, unprovenService).status, 'UNPROVEN');
   assert.equal(auditReadOnlyWriteSurface(cleanUi, unprovenService).verifiedReadOnly, false);
   assert.equal(auditReadOnlyWriteSurface(cleanUi, dirtyService).status, 'WRITE_FOUND');
+});
+
+test('R9 & R10: local sub-router, raw HTTP branches, default GET fetch, React setter, type-only dynamic import, arrow param types, ImagePreview, and Preset const do not false-positive', () => {
+  const svcRes = auditServiceReadOnlySurface([
+    {
+      file: 'apps/service/src/app.ts',
+      source: `
+        const r = Router();
+        app.use('/records', r);
+        r.get('/', list);
+        app.post('/auth/logout', logout);
+        if (req.method === 'GET' && req.url === '/records') list();
+        if (req.method === 'POST' && req.url === '/auth/logout') logout();
+        const f = (t: 'MakeService.GetResource' | 'MakeService.CreateResource') => t;
+        const T = 'MakeService.UpdateResource';
+        gateway.requestJson(ctx, '/preset/v1/entity', { target: T });
+      `,
+    },
+  ]);
+  assert.deepEqual(svcRes.findings, []);
+  assert.deepEqual(svcRes.unproven, []);
+
+  const uiRes = auditUiReadOnlySurface([
+    {
+      file: 'apps/ui/src/pages/ReadOnlyPage.tsx',
+      source: `
+        type ActionsProps = import('@qfei-design/make-app-actions').ActionBarProps;
+        export const ReadOnlyPage = ({ removeLocalPreview }) => {
+          const [rowData, setRowData] = useState([]);
+          const load = async () => {
+            const res = await fetch('/api/make/app/entities/order/records');
+            setRowData(await res.json());
+          };
+          return <ImagePreview onDelete={removeLocalPreview} />;
+        };
+      `,
+    },
+  ]);
+  assert.deepEqual(uiRes.findings, []);
+  assert.deepEqual(uiRes.unproven, []);
 });
