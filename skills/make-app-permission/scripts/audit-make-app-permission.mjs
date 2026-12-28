@@ -96,29 +96,34 @@ function stripAmbientDeclareStatements(code) {
     const isBlockKind = ['class', 'enum', 'namespace', 'module', 'global'].includes(kind);
     let cursor = match.index + match[0].length;
     let depth = 0;
+    let angleDepth = 0;
     let lineStart = start;
+    let lastNonEmptyLine = '';
     while (cursor < mask.length) {
       const ch = mask[cursor];
       if (ch === '{') {
         const close = closingIndex(code, cursor);
         if (close >= 0) {
           cursor = close + 1;
-          if (isBlockKind && depth === 0) break;
+          if (isBlockKind && depth === 0 && angleDepth === 0) break;
           continue;
         }
       }
       if ('(['.includes(ch)) depth++;
       else if (')]'.includes(ch)) depth = Math.max(0, depth - 1);
-      else if (depth === 0 && ch === ';') {
+      else if (ch === '<' && mask[cursor + 1] !== '=' && mask[cursor + 1] !== '<') angleDepth++;
+      else if (ch === '>' && mask[cursor - 1] !== '=' && angleDepth > 0) angleDepth--;
+      else if (depth === 0 && angleDepth === 0 && ch === ';') {
         cursor++;
         break;
-      } else if (depth === 0 && ch === '\n') {
+      } else if (depth === 0 && angleDepth === 0 && ch === '\n') {
         const currentLine = mask.slice(lineStart, cursor).trimEnd();
+        if (currentLine.trim().length > 0) lastNonEmptyLine = currentLine;
         const rest = mask.slice(cursor + 1);
         const nextNonEmpty = rest.match(/^[ \t]*(?:\r?\n[ \t]*)*([^\r\n]*)/)?.[1]?.trimStart() ?? '';
-        const continuesFromCurrent = /(?:[:=|&,<]|=>)$/.test(currentLine)
-          || /(?:^|[^.\w$])(?:extends|infer|keyof|typeof|readonly)$/.test(currentLine);
-        const continuesOnNext = /^(?:[|&?:[\].]|\bextends\b)/.test(nextNonEmpty);
+        const continuesFromCurrent = /(?:[:=|&,<]|=>)$/.test(lastNonEmptyLine)
+          || /(?:^|[^.\w$])(?:extends|infer|keyof|typeof|readonly)$/.test(lastNonEmptyLine);
+        const continuesOnNext = /^(?:[|&?:[\].>]|\bextends\b)/.test(nextNonEmpty);
         if (!continuesFromCurrent && !continuesOnNext) break;
         lineStart = cursor + 1;
       }
@@ -492,26 +497,183 @@ function stripDiagnosticCalls(source) {
   return chars.join('');
 }
 
+function blockScopePathAt(mask, index) {
+  const stack = [];
+  for (let i = 0; i < index; i++) {
+    if (mask[i] === '{') stack.push(i);
+    else if (mask[i] === '}' && stack.length > 0) stack.pop();
+  }
+  return stack;
+}
+
+function blockScopeContains(outer, inner) {
+  return outer.length <= inner.length && outer.every((pos, idx) => inner[idx] === pos);
+}
+
 function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
   const cleaned = stripDiagnosticCalls(source);
   const code = maskJavaScriptNonCode(cleaned);
-  // Collect immutable local `const k = 'data.record.create'` / `const k = DATA_RECORD_CREATE` aliases
-  // inside this helper so `const k = 'data.record.create'; return evaluateField(a, e, f, k);` passes
-  // while unused `const hint = DATA_RECORD_CREATE; return check(a, e, f, META_FIELD_READ);` fails!
-  const keyAliases = new Set();
-  for (const decl of declarations(cleaned)) {
-    const rhs = unwrap(decl.expression);
-    if (keyTokenRegex.test(rhs) || keyAliases.has(rhs)) {
-      keyAliases.add(decl.name);
+
+  // Collect all scoped `const|let|var` declarations (including shadowed inner block bindings & destructuring)
+  // so `const k = 'data.record.create'; { const k = META_FIELD_READ; return check(..., k); }` fails closed!
+  const scopedDecls = [];
+  for (const match of code.matchAll(new RegExp(`\\b(const|let|var)\\s+(${identifier})\\b`, 'g'))) {
+    let cursor = match.index + match[0].length;
+    while (cursor < code.length && /\s/.test(code[cursor])) cursor++;
+    if (code[cursor] === ':') {
+      cursor++;
+      let depth = 0;
+      while (cursor < code.length) {
+        const ch = code[cursor];
+        if ('([{<'.includes(ch)) depth++;
+        else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+        else if (ch === '>' && code[cursor - 1] !== '=') depth = Math.max(0, depth - 1);
+        else if (depth === 0 && ch === '=' && code[cursor + 1] !== '=' && code[cursor + 1] !== '>') break;
+        else if (depth === 0 && ch === ';') break;
+        cursor++;
+      }
+    }
+    if (code[cursor] !== '=' || code[cursor + 1] === '=' || code[cursor + 1] === '>') {
+      scopedDecls.push({
+        kind: match[1],
+        name: match[2],
+        rhs: '',
+        index: match.index,
+        end: cursor,
+        scope: blockScopePathAt(code, match.index),
+      });
+      continue;
+    }
+    let rhsStart = cursor + 1;
+    while (rhsStart < cleaned.length && /[ \t]/.test(cleaned[rhsStart])) rhsStart++;
+    let depth = 0;
+    let end = rhsStart;
+    while (end < code.length) {
+      const ch = code[end];
+      if ('([{'.includes(ch)) depth++;
+      else if (')]}'.includes(ch)) {
+        if (depth === 0) break;
+        depth--;
+      } else if (depth === 0 && (ch === ';' || ch === '\n')) break;
+      end++;
+    }
+    scopedDecls.push({
+      kind: match[1],
+      name: match[2],
+      rhs: unwrap(cleaned.slice(rhsStart, end)),
+      index: match.index,
+      end,
+      scope: blockScopePathAt(code, match.index),
+    });
+  }
+  for (const match of code.matchAll(/\b(const|let|var)\s*([{[ ])/g)) {
+    let open = match.index + match[0].length - 1;
+    while (open < code.length && /\s/.test(code[open])) open++;
+    if (code[open] !== '{' && code[open] !== '[') continue;
+    const close = closingIndex(cleaned, open);
+    if (close < 0) continue;
+    const patMask = code.slice(open + 1, close);
+    const scope = blockScopePathAt(code, match.index);
+    for (const idMatch of patMask.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
+      const after = patMask.slice(idMatch.index + idMatch[0].length).trimStart();
+      if (after.startsWith(':')) continue;
+      scopedDecls.push({ kind: match[1], name: idMatch[0], rhs: '', index: match.index, end: close + 1, scope });
     }
   }
-  const matchesTokenOrAlias = (expr) => {
+  scopedDecls.sort((a, b) => a.index - b.index);
+
+  // Also collect inner arrow/function parameter shadows so `(k) => check(a, e, f, k)` cannot inherit outer `const k = 'data.record.create'`!
+  const innerParamScopes = [];
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] !== '(') continue;
+    const before = code.slice(Math.max(0, i - 24), i);
+    if (/\b(?:if|while|for|switch|return|throw|new)\s*$/.test(before)) continue;
+    const close = closingIndex(cleaned, i);
+    if (close < 0) continue;
+    const tail = code.slice(close + 1);
+    let bodyStart = -1;
+    let bodyEnd = -1;
+    const arrow = tail.match(/^\s*(?::\s*[^;={\n]{1,80})?=>\s*/);
+    if (arrow) {
+      const after = close + 1 + arrow[0].length;
+      if (code[after] === '{') {
+        const end = closingIndex(cleaned, after);
+        if (end >= 0) { bodyStart = after; bodyEnd = end + 1; }
+      } else {
+        bodyStart = after;
+        let depth = 0;
+        let end = after;
+        while (end < code.length) {
+          const ch = code[end];
+          if ('([{'.includes(ch)) depth++;
+          else if (')]}'.includes(ch)) { if (depth === 0) break; depth--; }
+          else if (depth === 0 && (ch === ';' || ch === '\n' || ch === ',')) break;
+          end++;
+        }
+        bodyEnd = end;
+      }
+    } else if (/\bfunction\b/.test(before)) {
+      const braceIdx = tail.indexOf('{');
+      if (braceIdx >= 0 && braceIdx < 80) {
+        const openB = close + 1 + braceIdx;
+        const end = closingIndex(cleaned, openB);
+        if (end >= 0) { bodyStart = openB; bodyEnd = end + 1; }
+      }
+    }
+    if (bodyStart >= 0 && bodyEnd > bodyStart) {
+      const paramNames = new Set();
+      const paramMask = code.slice(i + 1, close);
+      for (const m of paramMask.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
+        const after = paramMask.slice(m.index + m[0].length).trimStart();
+        if (after.startsWith(':') && paramMask.slice(0, m.index).includes('{')) continue;
+        paramNames.add(m[0]);
+      }
+      if (paramNames.size > 0) innerParamScopes.push({ headerStart: i, bodyStart, bodyEnd, names: paramNames });
+    }
+  }
+  for (const m of code.matchAll(/\b([A-Za-z_$][\w$]*)\s*=>\s*/g)) {
+    if (/\)\s*:\s*$/.test(code.slice(Math.max(0, m.index - 16), m.index))) continue;
+    const after = m.index + m[0].length;
+    let bodyEnd = after;
+    if (code[after] === '{') {
+      const end = closingIndex(cleaned, after);
+      if (end >= 0) bodyEnd = end + 1;
+    } else {
+      let depth = 0;
+      while (bodyEnd < code.length) {
+        const ch = code[bodyEnd];
+        if ('([{'.includes(ch)) depth++;
+        else if (')]}'.includes(ch)) { if (depth === 0) break; depth--; }
+        else if (depth === 0 && (ch === ';' || ch === '\n' || ch === ',')) break;
+        bodyEnd++;
+      }
+    }
+    if (bodyEnd > after) innerParamScopes.push({ headerStart: m.index, bodyStart: after, bodyEnd, names: new Set([m[1]]) });
+  }
+
+  const resolvesAliasToKey = (name, atPos, depth = 0) => {
+    if (depth > 5) return false;
+    const atScope = blockScopePathAt(code, atPos);
+    const decl = scopedDecls
+      .filter(d => d.name === name && d.end <= atPos && blockScopeContains(d.scope, atScope))
+      .at(-1);
+    if (!decl || decl.kind !== 'const' || !decl.rhs) return false;
+    if (innerParamScopes.some(s => s.headerStart > decl.index && s.bodyStart <= atPos && atPos < s.bodyEnd && s.names.has(name))) {
+      return false;
+    }
+    if (keyTokenRegex.test(decl.rhs)) return true;
+    if (/^[A-Za-z_$][\w$]*$/.test(decl.rhs)) return resolvesAliasToKey(decl.rhs, decl.index, depth + 1);
+    return false;
+  };
+
+  const matchesTokenOrAliasAt = (expr, atPos) => {
     const value = unwrap(expr);
-    if (keyTokenRegex.test(value) || keyAliases.has(value)) return true;
+    if (keyTokenRegex.test(value)) return true;
+    if (/^[A-Za-z_$][\w$]*$/.test(value) && resolvesAliasToKey(value, atPos)) return true;
     // Also recognize token/alias nested in an argument container (e.g. `[DATA_RECORD_CREATE]` or `{ permissionKey: k }`)
     const argMask = maskJavaScriptNonCode(value);
     for (const idMatch of argMask.matchAll(/\b[A-Za-z_$][\w$]*\b/g)) {
-      if (keyTokenRegex.test(idMatch[0]) || keyAliases.has(idMatch[0])) return true;
+      if (keyTokenRegex.test(idMatch[0]) || resolvesAliasToKey(idMatch[0], atPos)) return true;
     }
     const litMatch = value.match(/(['"`])(data\.record\.create|meta\.field\.(?:create|update))\1/);
     return Boolean(litMatch && keyTokenRegex.test(litMatch[0]));
@@ -520,7 +682,7 @@ function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
   // 1. Direct non-diagnostic call arguments
   if (calls(cleaned, identifier + '(?:\\.' + identifier + ')*').some(call =>
     !isDiagnosticCallArgument(code.slice(0, call.index))
-    && call.args.some(matchesTokenOrAlias))) {
+    && call.args.some(arg => matchesTokenOrAliasAt(arg, call.index)))) {
     return true;
   }
   // 2. Non-diagnostic comparisons (`===`/`!==`/`==`/`!=`) or direct `return` expressions
@@ -530,7 +692,7 @@ function hasNonDiagnosticPermissionKey(source, keyTokenRegex) {
     if (!token || isDiagnosticCallArgument(code.slice(0, match.index))) continue;
     // Ensure identifier tokens came from real code, not inside a string literal
     if (/^[A-Za-z_$]/.test(token) && code.slice(match.index, match.index + match[0].length).indexOf(token) < 0) continue;
-    if (keyTokenRegex.test(token) || keyAliases.has(token)) return true;
+    if (keyTokenRegex.test(token) || (/^[A-Za-z_$][\w$]*$/.test(token) && resolvesAliasToKey(token, match.index))) return true;
   }
   return false;
 }

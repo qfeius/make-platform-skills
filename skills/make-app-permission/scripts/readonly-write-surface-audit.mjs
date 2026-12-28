@@ -357,13 +357,30 @@ function extractDestructuredNames(patternText, names) {
 function extractParamNames(paramListText) {
   const names = new Set();
   const literalUnions = new Map();
+  const paramTypes = new Map();
   let firstParam = null;
   for (const raw of splitTopLevel(paramListText, ',')) {
     const trimmed = raw.trim().replace(/^\.\.\./, '').replace(/^(?:public|private|protected|readonly)\s+/g, '');
     if (!trimmed) continue;
     const eqIdx = splitTopLevel(trimmed, '=')[0].trim();
     if (eqIdx.startsWith('{') || eqIdx.startsWith('[')) {
-      extractDestructuredNames(eqIdx, names);
+      const colonParts = splitTopLevel(eqIdx, ':');
+      const patternPart = colonParts[0].trim();
+      extractDestructuredNames(patternPart, names);
+      if (patternPart.startsWith('{') && colonParts.length >= 2) {
+        const typeText = colonParts.slice(1).join(':').trim();
+        if (typeText.startsWith('{') && closingIndex(typeText, 0) === typeText.length - 1) {
+          const innerType = typeText.slice(1, -1);
+          for (const propEntry of splitTopLevel(innerType, ';').flatMap(seg => splitTopLevel(seg, ','))) {
+            const propParts = splitTopLevel(propEntry.trim(), ':');
+            if (propParts.length >= 2) {
+              const pName = propParts[0].trim().replace(/\?$/, '');
+              const pType = propParts.slice(1).join(':').trim();
+              if (isIdentifier(pName) && names.has(pName)) paramTypes.set(pName, pType);
+            }
+          }
+        }
+      }
       continue;
     }
     const colonParts = splitTopLevel(eqIdx, ':');
@@ -373,6 +390,7 @@ function extractParamNames(paramListText) {
       names.add(name);
       if (colonParts.length >= 2) {
         const typeStr = colonParts.slice(1).join(':').trim();
+        paramTypes.set(name, typeStr);
         const unionParts = splitTopLevel(typeStr, '|').map(s => s.trim()).filter(Boolean);
         if (unionParts.length > 0 && unionParts.every(isSingleQuotedLiteral)) {
           literalUnions.set(name, unionParts.map(s => s.slice(1, -1)));
@@ -380,7 +398,7 @@ function extractParamNames(paramListText) {
       }
     }
   }
-  return { names, literalUnions, firstParam };
+  return { names, literalUnions, paramTypes, firstParam };
 }
 
 // Skip an optional `: ReturnType` annotation (balanced across `<...>`, `{...}`, `(...)`, `[...]`)
@@ -465,14 +483,16 @@ function collectParamScopes(stripped, mask) {
       }
     }
     if (bodyStart >= 0 && bodyEnd > bodyStart) {
-      const { names, literalUnions, firstParam } = extractParamNames(stripped.slice(i + 1, close));
+      const { names, literalUnions, paramTypes, firstParam } = extractParamNames(stripped.slice(i + 1, close));
       if (names.size > 0 || fnName) {
-        scopes.push({ headerStart: i, bodyStart, bodyEnd, params: names, literalUnions, fnName, firstParam });
+        scopes.push({ headerStart: i, bodyStart, bodyEnd, params: names, literalUnions, paramTypes, fnName, firstParam });
       }
     }
   }
-  // 2. Single-identifier arrow parameters: `x => ...`
+  // 2. Single-identifier arrow parameters: `x => ...` (excluding TS return type annotations `(...): ReturnType =>`)
   for (const match of mask.matchAll(new RegExp(`\\b(${identifier})\\s*=>\\s*`, 'g'))) {
+    const before = mask.slice(Math.max(0, match.index - 24), match.index);
+    if (/\)\s*:\s*$/.test(before)) continue;
     const paramName = match[1];
     const afterArrow = match.index + match[0].length;
     let bodyStart = afterArrow;
@@ -490,12 +510,49 @@ function collectParamScopes(stripped, mask) {
         bodyEnd,
         params: new Set([paramName]),
         literalUnions: new Map(),
+        paramTypes: new Map(),
         fnName: null,
         firstParam: paramName,
       });
     }
   }
-  return scopes;
+  // 3. `for (const|let|var <binding> of|in ...)` loop-scoped bindings
+  for (const match of mask.matchAll(/\bfor\s*(?:await\s*)?\(\s*(const|let|var)\s+/g)) {
+    const openParen = match.index + match[0].indexOf('(');
+    const closeParen = closingIndex(stripped, openParen);
+    if (closeParen < 0) continue;
+    const bindingStart = match.index + match[0].length;
+    const headerInner = stripped.slice(bindingStart, closeParen);
+    const ofInMatch = mask.slice(bindingStart, closeParen).match(/\b(?:of|in)\b/);
+    if (!ofInMatch) continue;
+    const bindingText = headerInner.slice(0, ofInMatch.index).trim();
+    const names = new Set();
+    extractDestructuredNames(bindingText, names);
+    if (!names.size) continue;
+    let bodyCursor = closeParen + 1;
+    while (bodyCursor < mask.length && /\s/.test(mask[bodyCursor])) bodyCursor++;
+    let bodyStart = bodyCursor;
+    let bodyEnd = -1;
+    if (mask[bodyCursor] === '{') {
+      const end = closingIndex(stripped, bodyCursor);
+      if (end >= 0) bodyEnd = end + 1;
+    } else {
+      bodyEnd = expressionEnd(stripped, mask, bodyCursor);
+    }
+    if (bodyEnd > bodyStart) {
+      scopes.push({
+        headerStart: match.index,
+        bodyStart,
+        bodyEnd,
+        params: names,
+        literalUnions: new Map(),
+        paramTypes: new Map(),
+        fnName: null,
+        firstParam: null,
+      });
+    }
+  }
+  return scopes.sort((a, b) => (a.bodyStart - b.bodyStart) || (b.bodyEnd - a.bodyEnd));
 }
 
 function collectAllDeclarations(source, mask) {
@@ -523,7 +580,21 @@ function collectAllDeclarations(source, mask) {
       }
       if (!foundEq) continue;
     }
-    if (mask[cursor] !== '=' || mask[cursor + 1] === '=' || mask[cursor + 1] === '>') continue;
+    if (mask[cursor] !== '=' || mask[cursor + 1] === '=' || mask[cursor + 1] === '>') {
+      // Also record uninitialized `let x;` / `var x: T;` declarations so lexical binding & alias tracking see them.
+      if (match[1] !== 'const' && (mask[cursor] === ';' || mask[cursor] === ',' || mask[cursor] === '\n' || cursor >= mask.length)) {
+        results.push({
+          kind: match[1],
+          name: match[2],
+          expression: '',
+          isDestructured: false,
+          uninitialized: true,
+          index: match.index,
+          end: cursor,
+        });
+      }
+      continue;
+    }
     let start = cursor + 1;
     while (start < source.length && /[ \t]/.test(source[start])) start++;
     const end = expressionEnd(source, mask, start);
@@ -580,6 +651,17 @@ function collectAllDeclarations(source, mask) {
       });
     }
   }
+  // 3. Nested `function name(...)` declarations (shadow outer bindings cleanly)
+  for (const match of mask.matchAll(new RegExp(`(?<![.\\w$])\\bfunction\\s*\\*?\\s+(${identifier})\\s*(?:<[^>\\n]*>\\s*)?\\(`, 'g'))) {
+    results.push({
+      kind: 'function',
+      name: match[1],
+      expression: '',
+      isDestructured: true,
+      index: match.index,
+      end: match.index + match[0].length,
+    });
+  }
   return results.sort((a, b) => a.index - b.index);
 }
 
@@ -617,13 +699,32 @@ function isShadowedByParamAt(ctx, name, declIndex, at) {
     && scope.params.has(name));
 }
 
-function visibleDeclaration(ctx, name, at) {
+// Resolve the innermost lexical binding (variable declaration, destructuring, function decl,
+// or parameter/loop scope) for `name` visible at offset `at`.
+function resolveLexicalBindingAt(ctx, name, at) {
+  if (!isIdentifier(name)) return null;
   const scope = scopeAt(ctx.mask, at);
   const decl = ctx.decls
     .filter(item => item.name === name && item.end <= at && containsScope(scopeAt(ctx.mask, item.index), scope))
     .at(-1) ?? null;
-  if (!decl || decl.isDestructured) return null;
-  if (isShadowedByParamAt(ctx, name, decl.index, at)) return null;
+  const paramScope = ctx.paramScopes
+    .filter(s => s.bodyStart <= at && at < s.bodyEnd && s.params.has(name))
+    .at(-1) ?? null;
+  if (decl && paramScope) {
+    return paramScope.headerStart > decl.index
+      ? { kind: 'param', scope: paramScope, declIndex: paramScope.headerStart }
+      : { kind: 'decl', decl, declIndex: decl.index };
+  }
+  if (paramScope) return { kind: 'param', scope: paramScope, declIndex: paramScope.headerStart };
+  if (decl) return { kind: 'decl', decl, declIndex: decl.index };
+  return null;
+}
+
+function visibleDeclaration(ctx, name, at) {
+  const binding = resolveLexicalBindingAt(ctx, name, at);
+  if (!binding || binding.kind !== 'decl') return null;
+  const decl = binding.decl;
+  if (decl.isDestructured || decl.uninitialized) return null;
   if (decl.kind !== 'const' && isVariableReassigned(ctx, name, decl.end, at)) return null;
   return decl;
 }
@@ -741,9 +842,86 @@ function resolveStringExpressionWithDecl(ctx, rawExpression, at, depth = 0) {
     const atScope = scopeAt(ctx.mask, at);
     // Exact sole negated `startsWith(...)` disjunct — rejects `!url.startsWith(...) && strict`!
     const exactNegStartsWithRe = new RegExp(`^!\\s*${escapePattern(guardedTarget)}\\.startsWith\\(\\s*(['"])([^'"]+)\\1\\s*\\)$`);
+    const isPrecededByUnbracedControl = (sliceMask, idx) => {
+      const before = sliceMask.slice(0, idx).trimEnd();
+      if (!before) return false;
+      if (/(?:\belse|\bdo|&&|\|\||\?|:|,|=>)$/.test(before)) return true;
+      if (before.endsWith(')')) {
+        // Walk back to matching `(` and reject if it belonged to `if (...)`, `while (...)`, `for (...)`, or `with (...)`
+        let depth = 0;
+        let openPos = -1;
+        for (let k = before.length - 1; k >= 0; k--) {
+          if (before[k] === ')') depth++;
+          else if (before[k] === '(') {
+            if (--depth === 0) { openPos = k; break; }
+          }
+        }
+        if (openPos >= 0 && /\b(?:if|while|for|with)\s*$/.test(before.slice(0, openPos))) return true;
+      }
+      return false;
+    };
+    const blockHasUnconditionalTopLevelReturnOrThrow = (blockSource, blockMask) => {
+      let cur = 0;
+      const len = blockMask.length;
+      while (cur < len) {
+        while (cur < len && /[\s;]/.test(blockMask[cur])) cur++;
+        if (cur >= len) break;
+        const rest = blockMask.slice(cur);
+        if (/^(?:throw|return)\b/.test(rest)) return true;
+        // Control statements with parenthesized condition: require braced body `{ ... }`; reject unbraced body (fail-closed!)
+        const ctrlParen = rest.match(/^(?:if|while|for|with|switch|catch)\s*\(/);
+        if (ctrlParen) {
+          const openP = cur + ctrlParen[0].length - 1;
+          const closeP = closingIndex(blockSource, openP);
+          if (closeP < 0) return false;
+          cur = closeP + 1;
+          while (cur < len && /\s/.test(blockMask[cur])) cur++;
+          if (blockMask[cur] !== '{') return false;
+          const closeB = closingIndex(blockSource, cur);
+          if (closeB < 0) return false;
+          cur = closeB + 1;
+          continue;
+        }
+        const ctrlKw = rest.match(/^(?:else|try|finally|do)\b/);
+        if (ctrlKw) {
+          cur += ctrlKw[0].length;
+          while (cur < len && /\s/.test(blockMask[cur])) cur++;
+          if (ctrlKw[0] === 'else' && /^if\s*\(/.test(blockMask.slice(cur))) continue;
+          if (blockMask[cur] !== '{') return false;
+          const closeB = closingIndex(blockSource, cur);
+          if (closeB < 0) return false;
+          cur = closeB + 1;
+          continue;
+        }
+        // Strip leading statement labels (`lbl:`) so labeled `lbl: if (strict)\n return;` is still rejected!
+        const labelMatch = rest.match(new RegExp(`^(${identifier})\\s*:(?!:)`));
+        if (labelMatch) {
+          cur += labelMatch[0].length;
+          continue;
+        }
+        // Skip a single plain top-level statement (no control keywords at start) up to `;` or newline at depth 0
+        const stmtStart = cur;
+        let depth = 0;
+        while (cur < len) {
+          const ch = blockMask[cur];
+          if ('([{'.includes(ch)) depth++;
+          else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1);
+          else if (depth === 0 && (ch === ';' || ch === '\n')) {
+            cur++;
+            break;
+          }
+          cur++;
+        }
+        if (/\b(?:if|else|while|for|switch|try|catch)\b/.test(blockMask.slice(stmtStart, cur))) {
+          return false;
+        }
+      }
+      return false;
+    };
     for (const ifMatch of guardMask.matchAll(/\bif\s*\(/g)) {
-      // The `if` guard must dominate `at` (same enclosing block scope, not nested inside another `if`).
+      // The `if` guard must dominate `at` (same enclosing block scope, not nested inside another `if` or unbraced control header).
       if (!containsScope(scopeAt(ctx.mask, baseOffset + ifMatch.index), atScope)) continue;
+      if (isPrecededByUnbracedControl(guardMask, ifMatch.index)) continue;
       const openParen = ifMatch.index + ifMatch[0].length - 1;
       const closeParen = closingIndex(guardSlice, openParen);
       if (closeParen < 0) continue;
@@ -763,31 +941,24 @@ function resolveStringExpressionWithDecl(ctx, rawExpression, at, depth = 0) {
         const blockClose = closingIndex(guardSlice, bodyCursor);
         if (blockClose >= 0) {
           guardEndAbs = baseOffset + blockClose + 1;
-          // Require an unconditional top-level `throw` or `return` statement inside `{ ... }`
-          // (reject nested `if (strict) return;` inside the guard block!).
-          const innerMask = guardMask.slice(bodyCursor + 1, blockClose);
-          let depth = 0;
-          let stmtStart = 0;
-          for (let j = 0; j <= innerMask.length; j++) {
-            const ch = innerMask[j];
-            if (j < innerMask.length && '([{'.includes(ch)) depth++;
-            else if (j < innerMask.length && ')]}'.includes(ch)) depth = Math.max(0, depth - 1);
-            else if (depth === 0 && (j === innerMask.length || ch === ';' || ch === '\n')) {
-              const stmt = innerMask.slice(stmtStart, j).trim();
-              if (/^(?:throw|return)\b/.test(stmt)) {
-                unconditionallyTerminates = true;
-                break;
-              }
-              stmtStart = j + 1;
-            }
-          }
+          unconditionallyTerminates = blockHasUnconditionalTopLevelReturnOrThrow(
+            guardSlice.slice(bodyCursor + 1, blockClose),
+            guardMask.slice(bodyCursor + 1, blockClose),
+          );
         }
       }
       if (!unconditionallyTerminates) continue;
-      // Reject if `guardedTarget` (or its root object) is reassigned between the guard and `at`!
+      // Reject if `guardedTarget` (or its root/parent object) is mutated via dot, bracket, Object.assign, or Reflect.set between guard and `at`!
       const afterGuardMask = ctx.mask.slice(guardEndAbs, at);
-      const targetRoot = guardedTarget.split('.')[0];
-      const reassignedTarget = new RegExp(`(?<![.\\w$])(?:${escapePattern(guardedTarget)}|${escapePattern(targetRoot)})\\s*=(?!=|>)`).test(afterGuardMask);
+      const targetParts = guardedTarget.split('.');
+      const targetRoot = targetParts[0];
+      const parentExpr = targetParts.length > 1 ? targetParts.slice(0, -1).join('.') : null;
+      const reassignedTarget = new RegExp(`(?<![.\\w$])(?:${escapePattern(guardedTarget)}|${escapePattern(targetRoot)})\\s*=(?!=|>)`).test(afterGuardMask)
+        || (parentExpr && new RegExp(`(?<![.\\w$])${escapePattern(parentExpr)}\\s*\\[[^\\]]+\\]\\s*=(?!=|>)`).test(afterGuardMask))
+        || new RegExp(`(?<![.\\w$])${escapePattern(targetRoot)}\\s*\\[[^\\]]+\\]\\s*=(?!=|>)`).test(afterGuardMask)
+        || new RegExp(`\\bdelete\\s+(?:${escapePattern(guardedTarget)}|${escapePattern(targetRoot)}\\s*\\[)`).test(afterGuardMask)
+        || new RegExp(`[{\\[][^;\\n]*\\b${escapePattern(guardedTarget)}\\b[^;\\n]*[}\\]]\\s*=(?!=|>)`).test(afterGuardMask)
+        || new RegExp(`\\b(?:Object\\.assign|Reflect\\.set|Object\\.defineProperty|Object\\.defineProperties)\\s*\\(\\s*(?:${escapePattern(targetRoot)}${parentExpr ? `|${escapePattern(parentExpr)}` : ''})\\b`).test(afterGuardMask);
       if (reassignedTarget) continue;
       let guardedPrefix = matchedPart[2];
       if (sliceMatch && guardedPrefix.startsWith(sliceMatch[3])) {
@@ -826,42 +997,58 @@ function resolveObjectExpression(ctx, rawExpression, at, depth = 0) {
   return resolveObjectExpressionWithDecl(ctx, rawExpression, at, depth).expr;
 }
 
-// Track local aliases of `rootName` together with their valid interval `[start, end)`
-// (stopping at the first reassignment `alias = ...` so rebound aliases cannot affect the original object).
-function collectObjectAliasIntervals(ctx, rootName, afterDeclEnd, at) {
-  const firstReassign = (name, start) => {
-    const slice = ctx.mask.slice(start, at);
-    const m = slice.match(new RegExp(`(?<![.\\w$])${escapePattern(name)}\\s*=(?!=|>)`));
-    return m ? start + m.index : at;
-  };
-  const intervals = new Map([[rootName, { start: afterDeclEnd, end: firstReassign(rootName, afterDeclEnd) }]]);
+// Monotonic lexical-binding alias closure for `rootDecl`:
+// Tracks exact lexical binding `declIndex`es that may point to `rootDecl` without
+// truncating on conditional reassignments (and ignoring inner shadowed bindings of the same name).
+function collectObjectAliasBindings(ctx, rootDecl, afterDeclEnd, at) {
+  const trackedBindings = new Map([[rootDecl.index, rootDecl.name]]);
+  const trackedNames = new Set([rootDecl.name]);
+  const sliceMask = ctx.runtimeMask.slice(afterDeclEnd, at);
   let changed = true;
   let guard = 0;
   while (changed && guard++ < 4) {
     changed = false;
+    // 1. Variable declarations initialized from any tracked binding (`const|let|var alias = opts`)
     for (const decl of ctx.decls) {
-      if (decl.isDestructured || decl.index < afterDeclEnd || decl.end > at) continue;
+      if (decl.isDestructured || decl.uninitialized || decl.index < afterDeclEnd || decl.end > at) continue;
+      if (trackedBindings.has(decl.index)) continue;
       const rhs = stripTypeAssertion(decl.expression);
-      const parent = intervals.get(rhs);
-      if (parent && decl.index >= parent.start && decl.index < parent.end && !intervals.has(decl.name)) {
-        intervals.set(decl.name, { start: decl.end, end: firstReassign(decl.name, decl.end) });
+      if (!isIdentifier(rhs) || !trackedNames.has(rhs)) continue;
+      const rhsBinding = resolveLexicalBindingAt(ctx, rhs, decl.index);
+      if (rhsBinding && rhsBinding.kind === 'decl' && trackedBindings.has(rhsBinding.declIndex)) {
+        trackedBindings.set(decl.index, decl.name);
+        trackedNames.add(decl.name);
+        changed = true;
+      }
+    }
+    // 2. Reassignments into an existing variable (`alias = opts`)
+    const nameAlt = [...trackedNames].map(escapePattern).join('|');
+    const assignRe = new RegExp(`(?<![.\\w$])(${identifier})\\s*=(?!=|>)\\s*(${nameAlt})(?![.\\w$])`, 'g');
+    for (const m of sliceMask.matchAll(assignRe)) {
+      const absPos = afterDeclEnd + m.index;
+      const lhsBinding = resolveLexicalBindingAt(ctx, m[1], absPos);
+      const rhsBinding = resolveLexicalBindingAt(ctx, m[2], absPos);
+      if (lhsBinding?.kind === 'decl' && rhsBinding?.kind === 'decl'
+        && trackedBindings.has(rhsBinding.declIndex) && !trackedBindings.has(lhsBinding.declIndex)) {
+        trackedBindings.set(lhsBinding.declIndex, m[1]);
+        trackedNames.add(m[1]);
         changed = true;
       }
     }
   }
-  return intervals;
+  return { trackedBindings, trackedNames };
 }
 
 // Monotonic fail-closed mutation analysis for an options/props object:
 // Post-declaration mutations ONLY ADD possible candidates (never erase or downgrade an earlier write),
-// eliminating alias rebinding, braceless `if`, and conditional `Object.assign` false-negative classes.
+// bound by lexical `declIndex` so conditional alias rebinding never drops writes and inner shadowed declarations never interfere.
 function inspectObjectMutations(ctx, decl, at, propName) {
   if (!decl || decl.end >= at) return [];
   const afterDeclEnd = decl.end;
   const slice = ctx.runtimeSource.slice(afterDeclEnd, at);
   const sliceMask = ctx.runtimeMask.slice(afterDeclEnd, at);
-  const aliasIntervals = collectObjectAliasIntervals(ctx, decl.name, afterDeclEnd, at);
-  const aliasAlt = [...aliasIntervals.keys()].map(escapePattern).join('|');
+  const { trackedBindings, trackedNames } = collectObjectAliasBindings(ctx, decl, afterDeclEnd, at);
+  const aliasAlt = [...trackedNames].map(escapePattern).join('|');
   const targetLower = propName.toLowerCase();
   const events = [];
 
@@ -869,8 +1056,8 @@ function inspectObjectMutations(ctx, decl, at, propName) {
   const propAssignRe = new RegExp(`(?<![.\\w$])(${aliasAlt})(?:\\s*\\.\\s*(${identifier})|\\s*\\[\\s*([^\\]]+)\\s*\\])\\s*=(?!=|>)`, 'g');
   for (const match of sliceMask.matchAll(propAssignRe)) {
     const absPos = afterDeclEnd + match.index;
-    const interval = aliasIntervals.get(match[1]);
-    if (!interval || absPos < interval.start || absPos >= interval.end) continue;
+    const binding = resolveLexicalBindingAt(ctx, match[1], absPos);
+    if (!binding || binding.kind !== 'decl' || !trackedBindings.has(binding.declIndex)) continue;
     const rawKey = match[2] ?? resolveStringExpression(ctx, slice.slice(match.index, match.index + match[0].length).match(/\[([^\]]+)\]/)?.[1] ?? '', absPos);
     const rhsStart = match.index + match[0].length;
     const rhsEnd = expressionEnd(slice, sliceMask, rhsStart);
@@ -886,8 +1073,8 @@ function inspectObjectMutations(ctx, decl, at, propName) {
   for (const call of calls(slice, 'Object\\.assign')) {
     const targetName = unwrap(call.args[0] ?? '');
     const absPos = afterDeclEnd + call.index;
-    const interval = aliasIntervals.get(targetName);
-    if (!interval || absPos < interval.start || absPos >= interval.end) continue;
+    const binding = resolveLexicalBindingAt(ctx, targetName, absPos);
+    if (!binding || binding.kind !== 'decl' || !trackedBindings.has(binding.declIndex)) continue;
     for (const srcArg of call.args.slice(1)) {
       const resolved = extractObjectPropertyCandidates(ctx, srcArg, propName, absPos);
       for (const cand of resolved) {
@@ -898,12 +1085,35 @@ function inspectObjectMutations(ctx, decl, at, propName) {
     }
   }
 
+  // 3. `Reflect.set(alias, prop, value)` and `Object.defineProperty/defineProperties(alias, ...)`
+  for (const call of calls(slice, '(?:Reflect\\.set|Object\\.defineProperty|Object\\.defineProperties)')) {
+    const targetName = unwrap(call.args[0] ?? '');
+    const absPos = afterDeclEnd + call.index;
+    const binding = resolveLexicalBindingAt(ctx, targetName, absPos);
+    if (!binding || binding.kind !== 'decl' || !trackedBindings.has(binding.declIndex)) continue;
+    if (call.name === 'Reflect.set') {
+      const key = resolveStringExpression(ctx, call.args[1], absPos);
+      if (!key) {
+        events.push({ index: call.index, candidate: { state: 'unresolved', expr: call.args[2] ?? null, at: absPos } });
+      } else if (key.toLowerCase() === targetLower) {
+        events.push({ index: call.index, candidate: { state: 'found', expr: call.args[2] ?? '', at: absPos } });
+      }
+    } else if (call.name === 'Object.defineProperty') {
+      const key = resolveStringExpression(ctx, call.args[1], absPos);
+      if (!key || key.toLowerCase() === targetLower) {
+        events.push({ index: call.index, candidate: { state: 'unresolved', expr: null, at: absPos } });
+      }
+    } else {
+      events.push({ index: call.index, candidate: { state: 'unresolved', expr: null, at: absPos } });
+    }
+  }
+
   return events.sort((a, b) => a.index - b.index);
 }
 
 // Resolve ALL possible values for a property on an object expression following JavaScript
-// left-to-right override order + sound may-write branch merging for mutations.
-function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 0) {
+// left-to-right override order + monotonic fail-closed mutation union up to `mutateUntilAt`.
+function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 0, mutateUntilAt = at) {
   if (depth > 5) return [{ state: 'unresolved', expr: null, at }];
   const resolved = resolveObjectExpressionWithDecl(ctx, rawObjExpr, at, depth);
   if (!resolved.expr) return [{ state: 'unresolved', expr: null, at }];
@@ -920,7 +1130,7 @@ function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 
     if (!trimmed) continue;
     if (trimmed.startsWith('...')) {
       const spreadExpr = trimmed.slice(3).trim();
-      const spreadCands = extractObjectPropertyCandidates(ctx, spreadExpr, propName, resolved.at, depth + 1);
+      const spreadCands = extractObjectPropertyCandidates(ctx, spreadExpr, propName, resolved.at, depth + 1, resolved.at);
       const nonMissing = spreadCands.filter(c => c.state !== 'missing');
       if (nonMissing.length > 0) {
         const allFoundUnconditional = spreadCands.every(c => c.state === 'found');
@@ -928,18 +1138,35 @@ function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 
       }
       continue;
     }
-    if (trimmed.startsWith('[')) {
-      const closeBracket = closingIndex(trimmed, 0);
-      const keyExpr = closeBracket > 0 ? trimmed.slice(1, closeBracket) : '';
+    // Strip leading method/accessor modifiers (`get`, `set`, `async`, `*`) BEFORE parsing computed or identifier keys!
+    const strippedMod = trimmed.replace(/^(?:(?:async|get|set)\s+|\*\s*)+/, '').trim();
+    const hadModifier = strippedMod !== trimmed;
+
+    if (strippedMod.startsWith('[')) {
+      const closeBracket = closingIndex(strippedMod, 0);
+      const keyExpr = closeBracket > 0 ? strippedMod.slice(1, closeBracket) : '';
       const resolvedKey = resolveStringExpression(ctx, keyExpr, resolved.at);
       if (resolvedKey) {
         if (resolvedKey.toLowerCase() === targetLower) {
-          const rest = trimmed.slice(closeBracket + 1).trim();
-          const val = rest.startsWith(':') ? rest.slice(1).trim() : '<method>';
-          current = [{ state: 'found', expr: val, at: resolved.at }];
+          const rest = strippedMod.slice(closeBracket + 1).trim();
+          if (!hadModifier && rest.startsWith(':')) {
+            current = [{ state: 'found', expr: rest.slice(1).trim(), at: resolved.at }];
+          } else {
+            // Accessor (`get ['method']() {}`) or shorthand method (`['method']() {}`) cannot be treated as missing!
+            current = [{ state: 'unresolved', expr: null, at: resolved.at }];
+          }
         }
       } else {
         current = [...current, { state: 'unresolved', expr: null, at: resolved.at }];
+      }
+      continue;
+    }
+    // Accessor or shorthand method: `get method() { ... }`, `get 'X-Make-Target'() { ... }`, `method() { ... }`
+    const accessorMatch = strippedMod.match(new RegExp(`^(${identifier}|(['"])[^'"]+\\2)\\s*(?:<[^>\\n]*>\\s*)?\\(`));
+    if (accessorMatch && (hadModifier || !trimmed.includes(':'))) {
+      const key = accessorMatch[1].replace(/^['"]|['"]$/g, '').toLowerCase();
+      if (key === targetLower) {
+        current = [{ state: 'unresolved', expr: null, at: resolved.at }];
       }
       continue;
     }
@@ -954,9 +1181,10 @@ function extractObjectPropertyCandidates(ctx, rawObjExpr, propName, at, depth = 
     }
   }
 
-  // Monotonic post-declaration mutations: ALWAYS union (never let a mutation erase an earlier write!)
+  // Monotonic post-declaration mutations up to consumption point `mutateUntilAt`:
+  // ALWAYS union (never let a mutation erase an earlier write!)
   if (resolved.decl) {
-    const events = inspectObjectMutations(ctx, resolved.decl, at, propName);
+    const events = inspectObjectMutations(ctx, resolved.decl, Math.max(at, mutateUntilAt), propName);
     for (const ev of events) {
       current = [...current, ev.candidate];
     }
@@ -1133,44 +1361,84 @@ function extractTargetFromOptions(ctx, optionsExpr, at) {
       continue;
     }
     if (hCand.state !== 'found') continue;
-    const makeTargetCands = extractObjectPropertyCandidates(ctx, hCand.expr, 'x-make-target', hCand.at);
-    let sawResolved = false;
-    for (const mt of makeTargetCands) {
-      if (mt.state === 'unresolved') {
-        hasHeadersUnresolved = true;
-        sawResolved = true;
-        continue;
+    // Distinguish plain object literal headers (including `{ 'X-Make-Target': ..., ...extra }` and post-declaration
+    // mutations up to consumption point `at`) from `new Headers()` instances mutated via `.set()` / `.append()`.
+    const resolvedHdrObj = resolveObjectExpressionWithDecl(ctx, hCand.expr, hCand.at);
+    if (resolvedHdrObj.expr) {
+      const makeTargetCands = extractObjectPropertyCandidates(ctx, hCand.expr, 'x-make-target', hCand.at, 0, at);
+      for (const mt of makeTargetCands) {
+        if (mt.state === 'unresolved') {
+          hasHeadersUnresolved = true;
+        } else if (mt.state === 'found') {
+          const cls = classifyTargetExpr(ctx, mt.expr, mt.at);
+          if (cls.state === 'write') return cls;
+          if (cls.state === 'unresolved') hasHeadersUnresolved = true;
+          else if (cls.state === 'read') foundHeaderRead = cls;
+        }
       }
-      if (mt.state === 'found') {
-        sawResolved = true;
-        const cls = classifyTargetExpr(ctx, mt.expr, mt.at);
-        if (cls.state === 'write') return cls;
-        if (cls.state === 'unresolved') hasHeadersUnresolved = true;
-        else if (cls.state === 'read') foundHeaderRead = cls;
-      } else if (mt.state === 'missing') {
-        sawResolved = true;
-      }
+      continue;
     }
-    if (!sawResolved) {
-      const hdrName = unwrap(hCand.expr);
-      if (isIdentifier(hdrName)) {
-        const before = ctx.runtimeSource.slice(Math.max(0, at - 600), at);
-        const setCalls = calls(before, `${escapePattern(hdrName)}\\.set`);
-        let foundInSet = false;
-        for (const setCall of setCalls.reverse()) {
-          const hdrKey = resolveStringExpression(ctx, setCall.args[0], at)?.toLowerCase();
-          if (hdrKey === 'x-make-target') {
-            foundInSet = true;
-            const cls = classifyTargetExpr(ctx, setCall.args[1], at);
-            if (cls.state === 'write') return cls;
-            if (cls.state === 'unresolved') hasHeadersUnresolved = true;
-            else if (cls.state === 'read') foundHeaderRead = cls;
+
+    const hdrName = unwrap(hCand.expr);
+    if (isIdentifier(hdrName)) {
+      const hdrDecl = visibleDeclaration(ctx, hdrName, hCand.at);
+      const hdrRhs = hdrDecl ? unwrap(hdrDecl.expression) : '';
+      const isHeadersCtor = /^new\s+Headers\s*\(/.test(hdrRhs);
+      let ctorInitUnresolved = false;
+      if (isHeadersCtor) {
+        const openP = hdrRhs.indexOf('(');
+        const closeP = closingIndex(hdrRhs, openP);
+        const initArg = closeP > openP ? hdrRhs.slice(openP + 1, closeP).trim() : '';
+        if (initArg) {
+          const initCands = extractObjectPropertyCandidates(ctx, initArg, 'x-make-target', hdrDecl.index, 0, at);
+          for (const mt of initCands) {
+            if (mt.state === 'found') {
+              const cls = classifyTargetExpr(ctx, mt.expr, mt.at);
+              if (cls.state === 'write') return cls;
+              if (cls.state === 'unresolved') ctorInitUnresolved = true;
+              else if (cls.state === 'read') foundHeaderRead = cls;
+            } else if (mt.state === 'unresolved') {
+              ctorInitUnresolved = true;
+            }
           }
         }
-        if (!foundInSet) hasHeadersUnresolved = true;
-      } else {
+      }
+      const scanStart = hdrDecl ? hdrDecl.end : Math.max(0, at - 600);
+      const slice = ctx.runtimeSource.slice(scanStart, at);
+      const { trackedBindings, trackedNames } = hdrDecl
+        ? collectObjectAliasBindings(ctx, hdrDecl, scanStart, at)
+        : { trackedBindings: null, trackedNames: new Set([hdrName]) };
+      const hdrAlt = [...trackedNames].map(escapePattern).join('|');
+      const setCalls = calls(slice, `(?:${hdrAlt})\\.(?:set|append)`);
+      let foundInSet = false;
+      let anyUnresolvedSet = false;
+      for (const setCall of setCalls) {
+        const absPos = scanStart + setCall.index;
+        const recvName = setCall.name.split('.')[0];
+        if (trackedBindings) {
+          const b = resolveLexicalBindingAt(ctx, recvName, absPos);
+          if (!b || b.kind !== 'decl' || !trackedBindings.has(b.declIndex)) continue;
+        }
+        const hdrKey = resolveStringExpression(ctx, setCall.args[0], absPos)?.toLowerCase();
+        if (!hdrKey) {
+          anyUnresolvedSet = true;
+          continue;
+        }
+        if (hdrKey === 'x-make-target') {
+          foundInSet = true;
+          const cls = classifyTargetExpr(ctx, setCall.args[1], absPos);
+          if (cls.state === 'write') return cls;
+          if (cls.state === 'unresolved') anyUnresolvedSet = true;
+          else if (cls.state === 'read') foundHeaderRead = cls;
+        }
+      }
+      if (anyUnresolvedSet || ctorInitUnresolved || (!foundInSet && !isHeadersCtor)) {
+        hasHeadersUnresolved = true;
+      } else if (!foundInSet && !foundHeaderRead) {
         hasHeadersUnresolved = true;
       }
+    } else {
+      hasHeadersUnresolved = true;
     }
   }
   if (hasHeadersUnresolved) return { state: 'unresolved', value: null, decl: null };
@@ -1254,53 +1522,70 @@ function resolveRelativeFile(fromFile, specifier, contexts) {
   return null;
 }
 
-// Identify proven Agent-only repository classes whose `.request(...)` method strictly
-// prepends `/agent/v1` and delegates only to `gateway.fetchRaw` (e.g. `MakeAppAssistantRepository`).
-function collectProvenAgentRepoClasses(contexts) {
-  const provenClasses = new Set();
+// Identify proven Agent-only repository classes and the EXACT method names on each class
+// whose upstream calls all strictly prepend `/agent/v1` (e.g. `MakeAppAssistantRepository.request`).
+function collectProvenAgentRepoMethods(contexts) {
+  const provenMethods = new Map();
   for (const ctx of contexts) {
     for (const match of ctx.mask.matchAll(new RegExp(`\\bclass\\s+(${identifier})\\b[^{]*\\{`, 'g'))) {
       const className = match[1];
       const openBrace = match.index + match[0].length - 1;
       const closeBrace = closingIndex(ctx.stripped, openBrace);
       if (closeBrace < 0) continue;
-      const classBody = ctx.stripped.slice(openBrace + 1, closeBrace);
-      const upstreamCalls = calls(classBody, `(?:${identifier}\\.)*(?:fetchRaw|requestJson|fetch|request)`)
-        .filter(call => !isMethodOrFunctionDeclaration(ctx.stripped, ctx.mask, {
-          ...call,
-          index: openBrace + 1 + call.index,
-          end: openBrace + 1 + call.end,
-        }));
-      if (!upstreamCalls.length) continue;
-      const allAgentPrefixed = upstreamCalls.every(call => {
-        const urlArg = call.args.length >= 2 ? unwrap(call.args[1]) : unwrap(call.args[0] ?? '');
-        const resolved = resolveStringExpression(ctx, urlArg, openBrace + 1 + call.index);
-        return Boolean(resolved && classifyUpstreamMakePath(resolved) === 'agent');
-      });
-      if (allAgentPrefixed) provenClasses.add(className);
-    }
-  }
-  return provenClasses;
-}
-
-function isProvenAgentRepoReceiver(ctx, receiver, at, provenAgentClasses) {
-  if (!provenAgentClasses.size || !isIdentifier(receiver)) return false;
-  const classPattern = [...provenAgentClasses].map(escapePattern).join('|');
-  // 1. Typed parameter: `(assistant: MakeAppAssistantRepository | Pick<MakeAppAssistantRepository, ...>)`
-  for (const scope of ctx.paramScopes) {
-    if (scope.bodyStart <= at && at < scope.bodyEnd && scope.params.has(receiver)) {
-      const paramSlice = ctx.stripped.slice(scope.headerStart, scope.bodyStart);
-      if (new RegExp(`\\b${escapePattern(receiver)}\\s*:\\s*(?:Pick<\\s*)?(?:${classPattern})\\b`).test(paramSlice)) {
-        return true;
+      for (const scope of ctx.paramScopes) {
+        if (!scope.fnName || scope.fnName === 'constructor') continue;
+        if (scope.headerStart <= openBrace || scope.bodyEnd > closeBrace) continue;
+        // Require the method scope to be a direct member of this class (depth 1 inside class body)
+        if (scopeAt(ctx.mask, scope.headerStart).at(-1) !== openBrace) continue;
+        const methodBody = ctx.stripped.slice(scope.bodyStart, scope.bodyEnd);
+        const upstreamCalls = calls(methodBody, `(?:${identifier}\\.)*(?:fetchRaw|requestJson|fetch|request)`)
+          .filter(call => !isMethodOrFunctionDeclaration(ctx.stripped, ctx.mask, {
+            ...call,
+            index: scope.bodyStart + call.index,
+            end: scope.bodyStart + call.end,
+          }));
+        if (!upstreamCalls.length) continue;
+        const allAgentPrefixed = upstreamCalls.every(call => {
+          const urlArg = call.args.length >= 2 ? unwrap(call.args[1]) : unwrap(call.args[0] ?? '');
+          const resolved = resolveStringExpression(ctx, urlArg, scope.bodyStart + call.index);
+          return Boolean(resolved && classifyUpstreamMakePath(resolved) === 'agent');
+        });
+        if (allAgentPrefixed) {
+          if (!provenMethods.has(className)) provenMethods.set(className, new Set());
+          provenMethods.get(className).add(scope.fnName);
+        }
       }
     }
   }
-  // 2. Local instantiation: `const assistant = new MakeAppAssistantRepository(...)`
-  const decl = visibleDeclaration(ctx, receiver, at);
-  if (decl && new RegExp(`^new\\s+(?:${classPattern})\\b`).test(unwrap(decl.expression))) {
-    return true;
+  return provenMethods;
+}
+
+function isProvenAgentRepoMethodCall(ctx, receiver, methodTail, at, provenAgentMethods) {
+  if (!provenAgentMethods.size || !isIdentifier(receiver) || !methodTail) return false;
+  // Resolve the EXACT innermost lexical binding of `receiver` at `at` so inner destructuring/const/param
+  // shadows (`const { assistant } = other`) NEVER inherit an outer parameter's Agent repository type!
+  const binding = resolveLexicalBindingAt(ctx, receiver, at);
+  if (!binding) return false;
+  let matchedClass = null;
+  if (binding.kind === 'param') {
+    if (isVariableReassigned(ctx, receiver, binding.scope.bodyStart, at)) return false;
+    const afterStartMask = ctx.mask.slice(binding.scope.bodyStart, at);
+    if (new RegExp(`[{\\[][^;\\n]*\\b${escapePattern(receiver)}\\b[^;\\n]*[}\\]]\\s*=(?!=|>)`).test(afterStartMask)) return false;
+    const typeStr = binding.scope.paramTypes?.get(receiver)?.trim() ?? '';
+    const m = typeStr.match(new RegExp(`^(?:Readonly<\\s*)?(?:Pick<\\s*)?(${identifier})(?:\\s*,\\s*['"][^'"]+['"](?:\\s*\\|\\s*['"][^'"]+['"])*\\s*>|\\s*>)?$`));
+    if (m && provenAgentMethods.has(m[1])) matchedClass = m[1];
+  } else if (binding.kind === 'decl') {
+    const decl = binding.decl;
+    const afterDeclMask = ctx.mask.slice(decl.end, at);
+    const destructureReassigned = decl.kind !== 'const'
+      && new RegExp(`[{\\[][^;\\n]*\\b${escapePattern(receiver)}\\b[^;\\n]*[}\\]]\\s*=(?!=|>)`).test(afterDeclMask);
+    if (!decl.isDestructured && !decl.uninitialized && !destructureReassigned && (decl.kind === 'const' || !isVariableReassigned(ctx, receiver, decl.end, at))) {
+      const m = unwrap(decl.expression).match(new RegExp(`^new\\s+(${identifier})\\b`));
+      if (m && provenAgentMethods.has(m[1])) matchedClass = m[1];
+    }
   }
-  return false;
+  if (!matchedClass) return false;
+  return Boolean(provenAgentMethods.get(matchedClass)?.has(methodTail));
 }
 
 function isTransportWrapperDelegation(ctx, call, urlExpr, optsExpr) {
@@ -1323,14 +1608,28 @@ function isTransportWrapperDelegation(ctx, call, urlExpr, optsExpr) {
 
 function collectMountedSubRouterPrefixes(contexts) {
   // byFile: cross-file mounts onto imported child router modules (resolvedFile -> Set<prefix>)
-  // localMounts: scoped local mounts per file (resolvedFile -> Array<{ prefix, varName, declIndex, scopeStart, scopeEnd }>)
+  // byExport: cross-file mounts per exported symbol (`${resolvedFile}::${exportName}` -> Set<prefix>)
+  // unsafeExports: exports that have ANY non-read_safe, dynamic, aliased, or non-mount usage
+  // unsafeFiles: modules referenced via namespace import or re-export (never exclusively safe-mounted)
+  // localMounts: scoped local mounts per file keyed by exact lexical binding (bindingKind + bindingIndex)
   // unprovenMounts: unresolved write-prefix mounts (resolvedFile -> Array<{ index, detail }>)
   const byFile = new Map();
+  const byExport = new Map();
+  const unsafeExports = new Set();
+  const unsafeFiles = new Set();
   const localMounts = new Map();
   const unprovenMounts = new Map();
   const addFilePrefix = (targetFile, prefix) => {
     if (!byFile.has(targetFile)) byFile.set(targetFile, new Set());
     byFile.get(targetFile).add(prefix);
+  };
+  const addExportPrefix = (targetFile, exportedName, prefix) => {
+    const key = `${targetFile}::${exportedName}`;
+    if (!byExport.has(key)) byExport.set(key, new Set());
+    byExport.get(key).add(prefix);
+  };
+  const markExportUnsafe = (targetFile, exportedName) => {
+    unsafeExports.add(`${targetFile}::${exportedName}`);
   };
   const addLocalMount = (targetFile, entry) => {
     if (!localMounts.has(targetFile)) localMounts.set(targetFile, []);
@@ -1342,49 +1641,116 @@ function collectMountedSubRouterPrefixes(contexts) {
   };
 
   for (const ctx of contexts) {
-    const importedFiles = new Map();
+    // localName -> { targetFile, exportedName, importEnd }
+    const importedSymbols = new Map();
+    const safeMountSpansByLocal = new Map(); // localName -> Array<[start, end]>
+    const recordSafeMountSpan = (localName, start, end) => {
+      if (!safeMountSpansByLocal.has(localName)) safeMountSpansByLocal.set(localName, []);
+      safeMountSpansByLocal.get(localName).push([start, end]);
+    };
+
+    // Re-exports (`export * from './x'` / `export { foo } from './x'`) prevent exclusive-mount proof on target module
+    for (const match of ctx.stripped.matchAll(/\bexport\s+(?:[\w$,*{}\s]+?)\s+from\s*(['"])([^'"]+)\1/g)) {
+      if (ctx.mask.slice(match.index, match.index + 6) !== 'export') continue;
+      if (/^\s*type\b/.test(match[0].slice(6))) continue;
+      const target = resolveRelativeFile(ctx.resolvedFile, match[2], contexts);
+      if (target) unsafeFiles.add(target.resolvedFile);
+    }
+
     const importRe = /\bimport\s+([\w$,*{}\s]+?)\s+from\s*(['"])([^'"]+)\2/g;
     for (const match of ctx.stripped.matchAll(importRe)) {
       if (ctx.mask.slice(match.index, match.index + 6) !== 'import') continue;
       if (/^\s*type\b/.test(match[1])) continue;
       const target = resolveRelativeFile(ctx.resolvedFile, match[3], contexts);
       if (!target) continue;
+      const importEnd = match.index + match[0].length;
       const clause = match[1].trim();
+      if (/\*\s+as\s+/.test(clause)) {
+        unsafeFiles.add(target.resolvedFile);
+      }
       const named = clause.match(/\{([^}]+)\}/);
       if (named) {
         for (const item of named[1].split(',')) {
           const clean = item.trim().replace(/^type\s+/, '');
+          if (!clean) continue;
           const parts = clean.split(/\s+as\s+/).map(s => s.trim()).filter(Boolean);
-          if (parts.length) importedFiles.set(parts.at(-1), target.resolvedFile);
+          if (parts.length) {
+            importedSymbols.set(parts.at(-1), {
+              targetFile: target.resolvedFile,
+              exportedName: parts[0],
+              importEnd,
+            });
+          }
         }
       }
-      const def = clause.replace(/\{[^}]*\}/, '').replace(/,/g, '').trim();
-      if (isIdentifier(def)) importedFiles.set(def, target.resolvedFile);
+      const def = clause.replace(/\{[^}]*\}/, '').replace(/\*\s+as\s+\w+/, '').replace(/,/g, '').trim();
+      if (isIdentifier(def)) {
+        importedSymbols.set(def, {
+          targetFile: target.resolvedFile,
+          exportedName: 'default',
+          importEnd,
+        });
+      }
     }
 
     // Express/Hono: app.use('/prefix', routerOrFactory)
     for (const call of calls(ctx.stripped, `${identifier}(?:\\??\\.${identifier})*\\.use`)) {
       const prefix = resolveStringExpression(ctx, call.args[0], call.index);
-      if (!prefix || !prefix.startsWith('/')) continue;
-      for (const handlerArg of call.args.slice(1)) {
-        const ref = unwrap(handlerArg).match(new RegExp(`^(${identifier})`))?.[1];
+      const hasStaticPrefix = Boolean(prefix && prefix.startsWith('/'));
+      const handlerArgs = hasStaticPrefix ? call.args.slice(1) : call.args;
+      let searchCursor = call.index;
+      for (const handlerArg of handlerArgs) {
+        const argPos = ctx.stripped.indexOf(handlerArg, searchCursor);
+        if (argPos >= 0) searchCursor = argPos + handlerArg.length;
+        const cleanArg = unwrap(handlerArg);
+        const refMatch = cleanArg.match(new RegExp(`^(${identifier})(?:\\s*\\(|$)`));
+        const ref = refMatch?.[1];
         if (!ref) continue;
-        if (importedFiles.has(ref)) {
-          addFilePrefix(importedFiles.get(ref), prefix);
+        // Require the handler argument to be either the bare identifier `ref` or a single direct call `ref(...)`
+        const isDirectRefOrCall = isIdentifier(cleanArg)
+          || (cleanArg.includes('(') && closingIndex(cleanArg, cleanArg.indexOf('(')) === cleanArg.length - 1);
+        const imported = importedSymbols.get(ref);
+        if (imported) {
+          if (hasStaticPrefix && isDirectRefOrCall) {
+            addFilePrefix(imported.targetFile, prefix);
+            addExportPrefix(imported.targetFile, imported.exportedName, prefix);
+            if (classifyBusinessRoute('post', prefix) === 'read_safe') {
+              const refPos = argPos >= 0 ? ctx.stripped.indexOf(ref, argPos) : -1;
+              if (refPos >= 0) recordSafeMountSpan(ref, refPos, refPos + ref.length);
+            } else {
+              markExportUnsafe(imported.targetFile, imported.exportedName);
+            }
+          } else {
+            markExportUnsafe(imported.targetFile, imported.exportedName);
+          }
         } else {
-          // Bind local mount to the exact `const r = Router()` declaration OR enclosing function parameter scope
-          // (so `function mount(r) { app.use('/records', r); }` never contaminates `function other(r) { r.post('/auth/logout'); }`).
-          const decl = visibleDeclaration(ctx, ref, call.index);
-          const paramScope = !decl
-            ? ctx.paramScopes.filter(s => s.bodyStart <= call.index && call.index < s.bodyEnd && s.params.has(ref)).at(-1)
-            : null;
-          addLocalMount(ctx.resolvedFile, {
-            prefix,
-            varName: ref,
-            declIndex: decl ? decl.index : -1,
-            scopeStart: paramScope ? paramScope.bodyStart : -1,
-            scopeEnd: paramScope ? paramScope.bodyEnd : -1,
-          });
+          const binding = resolveLexicalBindingAt(ctx, ref, call.index);
+          if (hasStaticPrefix) {
+            // If local var was instantiated from an imported factory (`const second = createAssistantRouter(); app.use('/records', second)`),
+            // propagate the mount prefix back to that imported module AND mark the export non-exclusive!
+            if (binding?.kind === 'decl' && !binding.decl.isDestructured) {
+              const factoryRef = unwrap(binding.decl.expression).match(new RegExp(`^(${identifier})\\s*(?:\\(|$)`))?.[1];
+              if (factoryRef && importedSymbols.has(factoryRef)) {
+                const targetImp = importedSymbols.get(factoryRef);
+                addFilePrefix(targetImp.targetFile, prefix);
+                markExportUnsafe(targetImp.targetFile, targetImp.exportedName);
+              }
+            }
+            addLocalMount(ctx.resolvedFile, {
+              prefix,
+              varName: ref,
+              bindingKind: binding?.kind ?? 'unbound',
+              bindingIndex: binding?.declIndex ?? -1,
+            });
+          } else if (binding?.kind === 'decl') {
+            // Unprefixed local mount (`app.use(router)`) prevents `router` from claiming exclusive safe mounting!
+            addLocalMount(ctx.resolvedFile, {
+              prefix: '/',
+              varName: ref,
+              bindingKind: 'decl',
+              bindingIndex: binding.declIndex,
+            });
+          }
         }
       }
     }
@@ -1393,7 +1759,13 @@ function collectMountedSubRouterPrefixes(contexts) {
     // inline async callback plugins, AND multi-branch options.prefix candidates!
     for (const call of calls(ctx.stripped, `${identifier}(?:\\??\\.${identifier})*\\.register`)) {
       const rawPlugin = unwrap(call.args[0] ?? '');
-      if (!rawPlugin || !call.args[1]) continue;
+      if (!rawPlugin || !call.args[1]) {
+        if (isIdentifier(rawPlugin) && importedSymbols.has(rawPlugin)) {
+          const imp = importedSymbols.get(rawPlugin);
+          markExportUnsafe(imp.targetFile, imp.exportedName);
+        }
+        continue;
+      }
       const prefixCands = extractObjectPropertyCandidates(ctx, call.args[1], 'prefix', call.index);
       const resolvedPrefixes = [];
       let hasUnresolvedPrefix = false;
@@ -1409,10 +1781,21 @@ function collectMountedSubRouterPrefixes(contexts) {
       if (hasUnresolvedPrefix && !resolvedPrefixes.some(p => classifyBusinessRoute('post', joinPrefixes(p, '/')) === 'write')) {
         addUnprovenMount(ctx.resolvedFile, call.index, `register(${rawPlugin}, ...) has unresolved mount prefix`);
       }
+      if (isIdentifier(rawPlugin) && importedSymbols.has(rawPlugin)) {
+        const imp = importedSymbols.get(rawPlugin);
+        if (!hasUnresolvedPrefix && resolvedPrefixes.length > 0 && resolvedPrefixes.every(p => classifyBusinessRoute('post', p) === 'read_safe')) {
+          const pluginPos = ctx.stripped.indexOf(rawPlugin, call.index);
+          if (pluginPos >= 0 && pluginPos < call.end) recordSafeMountSpan(rawPlugin, pluginPos, pluginPos + rawPlugin.length);
+        } else {
+          markExportUnsafe(imp.targetFile, imp.exportedName);
+        }
+      }
       for (const prefix of [...new Set(resolvedPrefixes)]) {
         if (isIdentifier(rawPlugin)) {
-          if (importedFiles.has(rawPlugin)) {
-            addFilePrefix(importedFiles.get(rawPlugin), prefix);
+          if (importedSymbols.has(rawPlugin)) {
+            const imp = importedSymbols.get(rawPlugin);
+            addFilePrefix(imp.targetFile, prefix);
+            addExportPrefix(imp.targetFile, imp.exportedName, prefix);
             continue;
           }
           let bound = false;
@@ -1421,9 +1804,8 @@ function collectMountedSubRouterPrefixes(contexts) {
               addLocalMount(ctx.resolvedFile, {
                 prefix,
                 varName: scope.firstParam,
-                declIndex: -1,
-                scopeStart: scope.bodyStart,
-                scopeEnd: scope.bodyEnd,
+                bindingKind: 'param',
+                bindingIndex: scope.headerStart,
               });
               bound = true;
             }
@@ -1437,9 +1819,8 @@ function collectMountedSubRouterPrefixes(contexts) {
                 addLocalMount(ctx.resolvedFile, {
                   prefix,
                   varName: innerScope.firstParam,
-                  declIndex: -1,
-                  scopeStart: innerScope.bodyStart,
-                  scopeEnd: innerScope.bodyEnd,
+                  bindingKind: 'param',
+                  bindingIndex: innerScope.headerStart,
                 });
                 bound = true;
               }
@@ -1456,17 +1837,32 @@ function collectMountedSubRouterPrefixes(contexts) {
           addLocalMount(ctx.resolvedFile, {
             prefix,
             varName: inlineScope.firstParam,
-            declIndex: -1,
-            scopeStart: inlineScope.bodyStart,
-            scopeEnd: inlineScope.bodyEnd,
+            bindingKind: 'param',
+            bindingIndex: inlineScope.headerStart,
           });
         } else if (classifyBusinessRoute('post', joinPrefixes(prefix, '/')) === 'write') {
           addUnprovenMount(ctx.resolvedFile, call.index, `register(<plugin>, { prefix: '${prefix}' }) plugin callback could not be statically resolved`);
         }
       }
     }
+
+    // Exclusivity check: ANY runtime occurrence of an imported router/factory outside a verified
+    // read_safe direct mount (e.g. `const second = createAssistantRouter()`, dynamic mount, or helper call)
+    // immediately invalidates its exclusive-safe-mount qualification!
+    for (const [localName, info] of importedSymbols) {
+      const safeSpans = safeMountSpansByLocal.get(localName) ?? [];
+      const refRe = new RegExp(`(?<![.\\w$])${escapePattern(localName)}(?![\\w$])`, 'g');
+      for (const m of ctx.runtimeMask.matchAll(refRe)) {
+        if (m.index < info.importEnd) continue;
+        const inSafeSpan = safeSpans.some(([s, e]) => m.index >= s && m.index < e);
+        if (!inSafeSpan) {
+          markExportUnsafe(info.targetFile, info.exportedName);
+          break;
+        }
+      }
+    }
   }
-  return { byFile, localMounts, unprovenMounts };
+  return { byFile, byExport, unsafeExports, unsafeFiles, localMounts, unprovenMounts };
 }
 
 function joinPrefixes(prefix, subPath) {
@@ -1579,7 +1975,7 @@ function extractRawHttpBranchSnippet(runtimeSource, runtimeMask, matchIndex) {
 export function auditServiceReadOnlySurface(serviceEntries) {
   const contexts = serviceEntries.map(buildFileContext);
   const mounts = collectMountedSubRouterPrefixes(contexts);
-  const provenAgentClasses = collectProvenAgentRepoClasses(contexts);
+  const provenAgentMethods = collectProvenAgentRepoMethods(contexts);
   const findings = [];
   const unproven = [];
 
@@ -1610,15 +2006,15 @@ export function auditServiceReadOnlySurface(serviceEntries) {
     const presetTargetDecls = new Map(); // decl -> Set<[callStart, callEnd]>
 
     const matchingLocalPrefixes = (receiverName, atIndex) => {
-      const decl = visibleDeclaration(ctx, receiverName, atIndex);
+      const binding = resolveLexicalBindingAt(ctx, receiverName, atIndex);
       const matched = [];
       for (const entry of fileLocalMounts) {
         if (entry.varName !== receiverName) continue;
-        if (entry.scopeStart >= 0) {
-          if (entry.scopeStart <= atIndex && atIndex < entry.scopeEnd) matched.push(entry.prefix);
-        } else if (entry.declIndex < 0) {
-          if (!decl) matched.push(entry.prefix);
-        } else if (decl && decl.index === entry.declIndex) {
+        if (binding) {
+          if (entry.bindingKind === binding.kind && entry.bindingIndex === binding.declIndex) {
+            matched.push(entry.prefix);
+          }
+        } else if (entry.bindingKind === 'unbound') {
           matched.push(entry.prefix);
         }
       }
@@ -1732,12 +2128,99 @@ export function auditServiceReadOnlySurface(serviceEntries) {
       }
     }
 
-    // Pre-collect `router.use(...)` middleware spans in this file so `S1e` can verify
-    // when a `req.method === 'POST'` guard runs exclusively inside a sub-router mounted at `/agent/v1` (or `/auth`).
-    const routerUseSpans = calls(runtimeSource, `${identifier}(?:\\??\\.${identifier})*\\.use`).map(c => [c.index, c.end]);
-    const exclusivelySafeMountedRouter = crossFilePrefixes.size > 0
-      && [...crossFilePrefixes].every(p => classifyBusinessRoute('post', p) === 'read_safe')
-      && fileLocalMounts.length === 0;
+    // Bind exclusive-safe-mount proof strictly to the EXACT `Router()` instance returned by an
+    // exported factory (or directly exported `Router()`) whose EVERY reference across all service files
+    // is a direct `read_safe` mount (never covering sibling routers, local aliases, or dynamic mounts).
+    const safeRouterDeclIndices = new Set();
+    const isExportExclusivelyReadSafe = (exportName) => {
+      if (mounts.unsafeFiles.has(resolvedFile)) return false;
+      const key = `${resolvedFile}::${exportName}`;
+      if (mounts.unsafeExports.has(key)) return false;
+      const prefixes = mounts.byExport.get(key);
+      return Boolean(prefixes && prefixes.size > 0 && [...prefixes].every(p => classifyBusinessRoute('post', p) === 'read_safe'));
+    };
+    const isLocallyMountedDecl = (declIdx) =>
+      fileLocalMounts.some(entry => entry.bindingKind === 'decl' && entry.bindingIndex === declIdx);
+
+    // 1. Exported factory functions (`export function createXxxRouter(...)` / `export const createXxxRouter = (...) => { ... }`)
+    for (const expMatch of runtimeMask.matchAll(new RegExp(`\\bexport\\s+(?:(default)\\s+)?(?:(?:async\\s+)?function\\s+(${identifier})|(const|let|var)\\s+(${identifier})\\b)`, 'g'))) {
+      const isDefault = Boolean(expMatch[1]);
+      const exportName = isDefault ? 'default' : (expMatch[2] ?? expMatch[4]);
+      const localName = expMatch[2] ?? expMatch[4];
+      if (!exportName || !isExportExclusivelyReadSafe(exportName)) continue;
+      // Find the defining scope/declaration end and ensure the factory is not also called locally inside this same file
+      let bodyStart = -1;
+      let bodyEnd = -1;
+      let declEnd = expMatch.index + expMatch[0].length;
+      if (expMatch[2]) {
+        const fnScope = ctx.paramScopes.find(s => s.fnName === localName && s.headerStart >= expMatch.index && s.headerStart < expMatch.index + 80);
+        if (fnScope) { bodyStart = fnScope.bodyStart; bodyEnd = fnScope.bodyEnd; declEnd = fnScope.bodyEnd; }
+      } else {
+        const decl = ctx.decls.find(d => !d.isDestructured && d.name === localName && d.index >= expMatch.index && d.index < expMatch.index + 24);
+        if (decl) {
+          declEnd = decl.end;
+          if (/^(?:express\.)?Router\s*\(/.test(unwrap(decl.expression))) {
+            if (!isLocallyMountedDecl(decl.index)) safeRouterDeclIndices.add(decl.index);
+            continue;
+          }
+          const fnScope = ctx.paramScopes.find(s => s.headerStart >= decl.index && s.bodyEnd <= decl.end + 2);
+          if (fnScope) { bodyStart = fnScope.bodyStart; bodyEnd = fnScope.bodyEnd; }
+        }
+      }
+      if (bodyStart < 0 || bodyEnd <= bodyStart) continue;
+      // Reject if this factory is referenced anywhere else in the same file outside its own definition
+      const selfRefRe = new RegExp(`(?<![.\\w$])${escapePattern(localName)}(?![\\w$])`, 'g');
+      let hasExternalSelfRef = false;
+      for (const m of runtimeMask.matchAll(selfRefRe)) {
+        if (m.index >= expMatch.index && m.index < declEnd) continue;
+        hasExternalSelfRef = true;
+        break;
+      }
+      if (hasExternalSelfRef) continue;
+      // Verify the factory returns a local `const router = Router()` declared inside `[bodyStart, bodyEnd)`
+      const bodyMask = runtimeMask.slice(bodyStart, bodyEnd);
+      const bodySrc = runtimeSource.slice(bodyStart, bodyEnd);
+      const returnRouterIndices = new Set();
+      let hasNonRouterReturn = false;
+      for (const retMatch of bodyMask.matchAll(/\breturn\s+/g)) {
+        const absRet = bodyStart + retMatch.index;
+        // Only inspect direct returns of the factory function itself (not nested middleware callbacks!)
+        const innermostScope = ctx.paramScopes.filter(s => s.bodyStart <= absRet && absRet < s.bodyEnd).at(-1);
+        if (!innermostScope || innermostScope.bodyStart !== bodyStart) continue;
+        const exprStart = retMatch.index + retMatch[0].length;
+        const exprEnd = expressionEnd(bodySrc, bodyMask, exprStart);
+        const retExpr = unwrap(bodySrc.slice(exprStart, exprEnd));
+        if (!isIdentifier(retExpr)) { hasNonRouterReturn = true; break; }
+        const retBinding = resolveLexicalBindingAt(ctx, retExpr, absRet);
+        if (retBinding?.kind === 'decl'
+          && !retBinding.decl.isDestructured
+          && retBinding.decl.kind === 'const'
+          && retBinding.decl.index >= bodyStart
+          && retBinding.decl.end <= bodyEnd
+          && /^(?:express\.)?Router\s*\(/.test(unwrap(retBinding.decl.expression))
+          && !isLocallyMountedDecl(retBinding.decl.index)) {
+          returnRouterIndices.add(retBinding.decl.index);
+        } else {
+          hasNonRouterReturn = true;
+          break;
+        }
+      }
+      if (!hasNonRouterReturn && returnRouterIndices.size > 0) {
+        for (const idx of returnRouterIndices) safeRouterDeclIndices.add(idx);
+      }
+    }
+
+    const safeRouterUseSpans = [];
+    if (safeRouterDeclIndices.size > 0) {
+      for (const c of calls(runtimeSource, `${identifier}(?:\\??\\.${identifier})*\\.use`)) {
+        const recv = c.name.split('.').slice(0, -1).join('.');
+        if (!isIdentifier(recv)) continue;
+        const b = resolveLexicalBindingAt(ctx, recv, c.index);
+        if (b?.kind === 'decl' && safeRouterDeclIndices.has(b.declIndex)) {
+          safeRouterUseSpans.push([c.index, c.end]);
+        }
+      }
+    }
 
     // S1e: Raw Node HTTP method dispatch (`req.method === 'POST' && req.url === '/records'`)
     for (const match of runtimeSource.matchAll(/\b(?:req|request)\s*\.\s*method\s*===?\s*(['"`])(POST|PUT|PATCH|DELETE)\1/gi)) {
@@ -1747,8 +2230,8 @@ export function auditServiceReadOnlySurface(serviceEntries) {
       if (pathLiterals.some(p => isBusinessRecordWritePath(method, p))) {
         const hit = pathLiterals.find(p => isBusinessRecordWritePath(method, p));
         recordWrite(match.index, 'service_raw_http_write_route', `raw HTTP ${method.toUpperCase()} ${hit}`);
-      } else if (exclusivelySafeMountedRouter && routerUseSpans.some(([s, e]) => match.index >= s && match.index <= e)) {
-        // Provably inside a sub-router middleware whose ONLY mount prefix(es) are verified read_safe (e.g. `/api/make/app/agent/v1`).
+      } else if (safeRouterUseSpans.some(([s, e]) => match.index >= s && match.index <= e)) {
+        // Provably inside a specific Router instance returned by an exported factory whose ONLY mount(s) are verified read_safe.
         continue;
       } else if (pathLiterals.length === 0 || !pathLiterals.every(p => classifyBusinessRoute(method, p) === 'read_safe')) {
         if (!/createMakeAgentProxyMiddleware|authProxy|\/auth\/|\/oauth\/|\/agent\/v1/.test(snippet)) {
@@ -1796,10 +2279,11 @@ export function auditServiceReadOnlySurface(serviceEntries) {
       }
 
       let resolvedUrl = resolveStringExpression(ctx, urlExpr, call.index);
-      // If receiver is provably typed/instantiated from a verified `/agent/v1`-only repository class
+      // If the EXACT innermost lexical binding of `receiver` is provably typed/instantiated from a verified
+      // `/agent/v1`-only repository class AND `methodTail` is a verified `/agent/v1` method on that class
       // AND the passed path does not point to `/data/v1`, `/workflow/v1`, `/records`, or `/entities`,
       // resolve its effective upstream path under `/agent/v1`.
-      if (isProvenAgentRepoReceiver(ctx, receiver, call.index, provenAgentClasses)) {
+      if (isProvenAgentRepoMethodCall(ctx, receiver, methodTail, call.index, provenAgentMethods)) {
         const explicitKind = resolvedUrl ? classifyUpstreamMakePath(resolvedUrl) : 'other';
         const explicitWrite = resolvedUrl ? isBusinessRecordWritePath('post', resolvedUrl) : false;
         if (explicitKind !== 'data_record' && explicitKind !== 'workflow_submit' && explicitKind !== 'workflow_mixed' && !explicitWrite) {
@@ -2126,6 +2610,7 @@ function isReactStateSetterAt(ctx, name, at) {
 }
 
 function collectAliasedCanvasSetters(ctx) {
+  // aliasName -> Set<declIndex> so renamed CanvasTable setters are scoped strictly to their lexical binding!
   const aliases = new Map();
   for (const decl of ctx.decls) {
     if (!decl.isDestructured || !decl.patternText?.startsWith('{')) continue;
@@ -2136,7 +2621,8 @@ function collectAliasedCanvasSetters(ctx) {
         const key = pair[0].trim().replace(/^['"`]|['"`]$/g, '');
         const alias = pair[1].trim();
         if ((key === 'setRowData' || key === 'setCellData') && isIdentifier(alias)) {
-          aliases.set(alias, key);
+          if (!aliases.has(alias)) aliases.set(alias, new Set());
+          aliases.get(alias).add(decl.index);
         }
       }
     }
@@ -2280,12 +2766,20 @@ export function auditUiReadOnlySurface(uiEntries) {
       }
     }
     // Catch member calls (`tableRef.current.setRowData(...)`), destructured calls (`const { setRowData } = table; setRowData(...)`),
-    // AND renamed destructuring (`const { setRowData: commit } = table; commit(...)`), while skipping unshadowed React `useState` setters.
+    // AND lexically-scoped renamed destructuring (`const { setRowData: commit } = table; commit(...)`),
+    // while skipping unshadowed React `useState` setters and unrelated functions defining their own `commit`.
     const setterAliases = collectAliasedCanvasSetters(ctx);
     const setterNames = ['setCellData', 'setRowData', ...setterAliases.keys()].map(escapePattern).join('|');
     for (const call of calls(runtimeSource, `(?:${identifier}\\??\\.)*(?:${setterNames})`)) {
       if (isMethodOrFunctionDeclaration(runtimeSource, ctx.runtimeMask, call)) continue;
-      if (!call.name.includes('.') && !setterAliases.has(call.name) && isReactStateSetterAt(ctx, call.name, call.index)) continue;
+      const tail = call.name.split('.').at(-1);
+      if (tail !== 'setCellData' && tail !== 'setRowData') {
+        if (call.name.includes('.')) continue;
+        const binding = resolveLexicalBindingAt(ctx, call.name, call.index);
+        if (!binding || binding.kind !== 'decl' || !setterAliases.get(call.name)?.has(binding.declIndex)) continue;
+      } else if (!call.name.includes('.') && isReactStateSetterAt(ctx, call.name, call.index)) {
+        continue;
+      }
       recordWrite(call.index, 'ui_canvas_cell_write', `CanvasTable ${call.name}() mutation`);
     }
 

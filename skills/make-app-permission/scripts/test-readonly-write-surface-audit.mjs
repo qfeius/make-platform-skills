@@ -441,3 +441,139 @@ test('R9 & R10: local sub-router, raw HTTP branches, default GET fetch, React se
   assert.deepEqual(uiRes.findings, []);
   assert.deepEqual(uiRes.unproven, []);
 });
+
+test('R5 convergence: lexical bindings, monotonic alias closure, Agent proof narrowing, startsWith guards, nested headers, HTTP accessors, and Headers.set()', () => {
+  const statusOf = (res) => (res.findings.length > 0 ? 'WRITE' : res.unproven.length > 0 ? 'REVIEW' : 'PASS');
+
+  // P1-1: Conditional alias rebinding, inner shadowed declarations, Reflect.set, Object.defineProperty
+  for (const [label, src] of [
+    ['cond-rebind', `function send(detach) { const opts = { method: 'GET' }; let alias = opts; if (detach) alias = {}; alias.method = 'POST'; fetch('/records', opts); }`],
+    ['inner-shadow', `const opts = { method: 'GET' }; function other() { const opts = {}; } opts.method = 'POST'; fetch('/records', opts);`],
+    ['uninit-rebind', `function send() { const opts = { method: 'GET' }; let alias; alias = opts; alias.method = 'POST'; fetch('/records', opts); }`],
+    ['reflect-set', `function send() { const opts = { method: 'GET' }; Reflect.set(opts, 'method', 'POST'); fetch('/records', opts); }`],
+  ]) {
+    assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: src }])), 'WRITE', `UI P1-1 ${label}`);
+    assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: src }])), 'WRITE', `SVC P1-1 ${label}`);
+  }
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: `function send() { const opts = { method: 'GET' }; Object.defineProperty(opts, 'method', { value: 'POST' }); fetch('/records', opts); }` }])), 'REVIEW', 'UI Object.defineProperty');
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.tsx', source: `function P(detach) { const props = {}; let alias = props; if (detach) alias = {}; alias.onCellEditCommit = save; return <CanvasTable {...props} />; }` }])), 'WRITE', 'P1-1 CanvasTable cond rebind');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: `function reg(fastify, detach) { const opts = { prefix: '/auth' }; let alias = opts; if (detach) alias = {}; alias.prefix = '/records'; fastify.register(async (r) => { r.post('/create', save); }, opts); }` }])), 'WRITE', 'P1-1 Fastify cond rebind');
+
+  // P1-2: Agent receiver lexical shadow, param reassignment, for-of shadow, non-proven method, union type
+  const agentRepo = {
+    file: 'apps/service/src/make-client/assistant.ts',
+    source: `export class AgentRepo { async request(ctx, req, sig) { return this.gateway.fetchRaw(ctx, \`/agent/v1\${req.path}\`, { method: req.method }); } }`,
+  };
+  for (const [label, body] of [
+    ['destructured-shadow', `function send(assistant: AgentRepo, other, req) { if (other) { const { assistant } = other; assistant.request(req.path, { method: 'POST', target: 'MakeService.CreateResource' }); } }`],
+    ['param-reassign', `function send(assistant: AgentRepo, other, req) { assistant = other; assistant.request(req.path, { method: 'POST', target: 'MakeService.CreateResource' }); }`],
+    ['param-destructure-reassign', `function send(assistant: AgentRepo, other, req) { ({ assistant } = other); assistant.request(req.path, { method: 'POST', target: 'MakeService.CreateResource' }); }`],
+    ['for-of-shadow', `function send(assistant: AgentRepo, list, req) { for (const assistant of list) { assistant.request(req.path, { method: 'POST', target: 'MakeService.CreateResource' }); } }`],
+    ['non-proven-method', `function send(assistant: AgentRepo, req) { assistant.fetch(req.path, { method: 'POST', target: 'MakeService.CreateResource' }); }`],
+    ['union-type', `function send(assistant: AgentRepo | OtherRepo, req) { assistant.request(req.path, { method: 'POST', target: 'MakeService.CreateResource' }); }`],
+  ]) {
+    const res = auditServiceReadOnlySurface([agentRepo, {
+      file: 'apps/service/src/routes/assistant.ts',
+      source: `import type { AgentRepo } from '../make-client/assistant.js';\n${body}`,
+    }]);
+    assert.equal(statusOf(res), 'WRITE', `P1-2 ${label}`);
+  }
+
+  // P1-3: Agent router exclusive mount proof rejects local alias mount, dynamic mount, sibling router, and return-typed factory passes cleanly
+  const routerMod = {
+    file: 'apps/service/src/routes/assistant.ts',
+    source: `export const createAssistantRouter = (a: string): Router => {
+      const router = Router();
+      router.use((req, res, next) => { if (req.method === 'POST') return save(req, res); next(); });
+      return router;
+    };`,
+  };
+  assert.equal(statusOf(auditServiceReadOnlySurface([routerMod, {
+    file: 'apps/service/src/app.ts',
+    source: `import { createAssistantRouter } from './routes/assistant.js';
+      app.use('/api/make/app/agent/v1', createAssistantRouter('k'));`,
+  }])), 'PASS', 'P1-3 return-typed factory exclusively mounted on /agent/v1');
+  assert.equal(statusOf(auditServiceReadOnlySurface([routerMod, {
+    file: 'apps/service/src/app.ts',
+    source: `import { createAssistantRouter } from './routes/assistant.js';
+      app.use('/api/make/app/agent/v1', createAssistantRouter('k'));
+      const second = createAssistantRouter('k');
+      app.use('/records', second);`,
+  }])), 'REVIEW', 'P1-3 local var second mount');
+  assert.equal(statusOf(auditServiceReadOnlySurface([routerMod, {
+    file: 'apps/service/src/app.ts',
+    source: `import { createAssistantRouter } from './routes/assistant.js';
+      app.use('/api/make/app/agent/v1', createAssistantRouter('k'));
+      app.use(dynamicPrefix, createAssistantRouter('k'));`,
+  }])), 'REVIEW', 'P1-3 extra dynamic mount');
+  assert.equal(statusOf(auditServiceReadOnlySurface([routerMod, {
+    file: 'apps/service/src/app.ts',
+    source: `import { createAssistantRouter } from './routes/assistant.js';
+      app.use('/api/make/app/agent/v1', createAssistantRouter('k'), leak(createAssistantRouter('k')));`,
+  }])), 'REVIEW', 'P1-3 leaked second call in same app.use');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{
+    file: 'apps/service/src/routes/assistant.ts',
+    source: `export function createAssistantRouter() {
+      const router = Router();
+      router.use((req, res, next) => { if (req.method === 'POST') return next(); next(); });
+      return router;
+    }
+    export function extra(app) {
+      app.use((req, res, next) => { if (req.method === 'POST') return save(req, res); next(); });
+    }`,
+  }, {
+    file: 'apps/service/src/app.ts',
+    source: `import { createAssistantRouter } from './routes/assistant.js';
+      app.use('/api/make/app/agent/v1', createAssistantRouter());`,
+  }])), 'REVIEW', 'P1-3 sibling app.use in same file');
+
+  // P1-4: startsWith guard multiline/outer/labeled unbraced if and bracket/Object.assign/delete mutations
+  for (const [label, src] of [
+    ['multiline-inner-if', `function send(req, strict) { if (!req.url.startsWith('/agent/v1/')) { if (strict)\n return; } fetch(req.url, { method: 'POST' }); }`],
+    ['labeled-inner-if', `function send(req, strict) { if (!req.url.startsWith('/agent/v1/')) { lbl: if (strict)\n return; } fetch(req.url, { method: 'POST' }); }`],
+    ['outer-braceless-if', `function send(req, strict) { if (strict) if (!req.url.startsWith('/agent/v1/')) return; fetch(req.url, { method: 'POST' }); }`],
+    ['outer-multiline-if', `function send(req, strict) { if (strict)\n if (!req.url.startsWith('/agent/v1/')) return; fetch(req.url, { method: 'POST' }); }`],
+    ['bracket-reassign', `function send(req) { if (!req.url.startsWith('/agent/v1/')) return; req['url'] = '/records'; fetch(req.url, { method: 'POST' }); }`],
+    ['object-assign-req', `function send(req) { if (!req.url.startsWith('/agent/v1/')) return; Object.assign(req, { url: '/records' }); fetch(req.url, { method: 'POST' }); }`],
+  ]) {
+    assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: src }])), 'REVIEW', `UI P1-4 ${label}`);
+    assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: src }])), 'REVIEW', `SVC P1-4 ${label}`);
+  }
+  const legitBracedGuard = `function send(req, debug) { if (!req.url.startsWith('/agent/v1/')) { if (debug) { log(); } return; } fetch(req.url, { method: 'POST' }); }`;
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: legitBracedGuard }])), 'PASS', 'UI P1-4 legit braced guard');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: legitBracedGuard }])), 'PASS', 'SVC P1-4 legit braced guard');
+
+  // P1-5: Nested headers mutation after opts declaration & HTTP getter method/header
+  const nestedHeaders = `function send(extra) { const headers = { 'X-Make-Target': 'MakeService.GetResource' }; const opts = { method: 'POST', headers }; Object.assign(headers, extra); fetch('/data/v1/record', opts); }`;
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: nestedHeaders }])), 'REVIEW', 'UI P1-5 nested headers');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: nestedHeaders }])), 'REVIEW', 'SVC P1-5 nested headers');
+  const getterMethod = `fetch('/records', { get method() { return 'POST'; } });`;
+  assert.equal(statusOf(auditUiReadOnlySurface([{ file: 'apps/ui/src/a.ts', source: getterMethod }])), 'REVIEW', 'UI P1-5 getter method');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{ file: 'apps/service/src/a.ts', source: getterMethod }])), 'REVIEW', 'SVC P1-5 getter method');
+
+  // P2-2: Nested router parameter shadowing does not inherit outer mount prefix
+  assert.equal(statusOf(auditServiceReadOnlySurface([{
+    file: 'apps/service/src/app.ts',
+    source: `function mount(r) { app.use('/records', r); r.get('/', list); function other(r) { r.post('/auth/logout', logout); } }`,
+  }])), 'PASS', 'P2-2 nested router param shadow');
+
+  // P2-3: Renamed CanvasTable setter alias scoped strictly to its lexical binding
+  assert.equal(statusOf(auditUiReadOnlySurface([{
+    file: 'apps/ui/src/a.tsx',
+    source: `function f(table) { const { setRowData: commit } = table; return commit; } function g() { const commit = () => {}; commit(x); }`,
+  }])), 'PASS', 'P2-3 unrelated commit() in g()');
+  assert.equal(statusOf(auditUiReadOnlySurface([{
+    file: 'apps/ui/src/a.tsx',
+    source: `function f(table) { const { setRowData: commit } = table; commit(rows); }`,
+  }])), 'WRITE', 'P2-3 real aliased commit() in f()');
+
+  // P2-4: Headers.set() read evidence passes while write evidence fails
+  assert.equal(statusOf(auditServiceReadOnlySurface([{
+    file: 'apps/service/src/a.ts',
+    source: `const headers = new Headers(); headers.set('X-Make-Target', 'MakeService.GetResource'); fetch('/data/v1/record', { method: 'POST', headers });`,
+  }])), 'PASS', 'P2-4 Headers.set read passes');
+  assert.equal(statusOf(auditServiceReadOnlySurface([{
+    file: 'apps/service/src/a.ts',
+    source: `const headers = new Headers(); headers.set('X-Make-Target', 'MakeService.CreateResource'); fetch(unknownUrl, { method: 'POST', headers });`,
+  }])), 'WRITE', 'P2-4 Headers.set write fails');
+});
